@@ -207,6 +207,15 @@ document.addEventListener("click", (e) => {
   if (e.target.id === "bystyle") { const t = document.getElementById("styles"); t.hidden = !t.hidden; e.target.textContent = t.hidden ? "Accuracy by image style" : "Hide accuracy by image style"; }
 });
 
+const fmtErr = (e) => (e >= 0.01 ? e.toFixed(2) : e >= 0.0001 ? e.toFixed(4) : e.toExponential(0));
+function provenanceNote(d) {
+  const c = d.calibration;
+  const scale = c ? `One pixel on this panel spans ${c.mz_per_px.toFixed(3)} m/z${c.axis_to != null ? `: the axis runs ${c.axis_from.toFixed(1)} to ${c.axis_to.toFixed(1)} m/z across a plot box ${Math.round(c.plot_width_px)} pixels wide` : ""}, fitted from ${c.n_points} bar positions. An m/z read from a bar can't be closer than that. One read from a printed label is as good as the label's last digit.`
+    : "This panel has no bar positions, so the pixel scale is unknown.";
+  const src = d.sources_recorded ? "" : " The extractor doesn't yet record which peaks came from a printed label, so the error shown is the bar-position bound.";
+  return `<p class="data gap" style="max-width:560px">${scale}${src}</p>`;
+}
+
 // ------------------------------------------------------------------ spectrum detail: the image and what was found on it
 async function viewSpectrum(id) {
   const [d, r] = await Promise.all([api(`/api/spectrum/${encodeURIComponent(id)}`), api("/api/run")]);
@@ -226,10 +235,13 @@ async function viewSpectrum(id) {
       </div>
       <div>
         <h2>Peaks</h2>
-        <table class="data gap peaks"><thead><tr><th>m/z</th><th>intensity</th></tr></thead><tbody>
-          ${d.peaks.map((p, k) => `<tr data-k="${k}"><td class="mono-num">${p.mz.toFixed(4)}</td><td class="mono-num">${(p.int * 100).toFixed(1)}%</td></tr>`).join("") || `<tr><td>No peaks found.</td></tr>`}
+        ${provenanceNote(d)}
+        <table class="data gap peaks"><thead><tr><th>m/z</th><th>read from</th><th>error</th><th>intensity</th></tr></thead><tbody>
+          ${d.peaks.map((p, k) => `<tr data-k="${k}"><td class="mono-num">${p.mz.toFixed(4)}</td><td>${p.source === "label" ? "printed label" : p.source === "bar" ? "bar position" : `<span class="muted">not recorded</span>`}</td><td class="mono-num">${p.error == null ? `<span class="muted">unknown</span>` : `${p.source ? "" : "up to "}±${fmtErr(p.error)}`}</td><td class="mono-num">${(p.int * 100).toFixed(1)}%</td></tr>`).join("") || `<tr><td>No peaks found.</td></tr>`}
         </tbody></table>
+        <p class="data muted gap">Intensity is each bar's height over the tallest bar in the panel.</p>
         <h2 class="section">Header</h2>
+        <p class="data muted gap">Read by OCR from the text printed on the image. Fields not printed are left out of the MGF.</p>
         <table class="data gap"><tbody>${d.header.map((h) => `<tr><td>${h.key}</td><td class="${h.value ? "" : "muted"}">${h.value ? esc(h.value) : "not on the image"}</td></tr>`).join("")}</tbody></table>
         ${d.notes ? `<p class="data muted gap">Reader note: ${esc(d.notes)}</p>` : ""}
       </div>

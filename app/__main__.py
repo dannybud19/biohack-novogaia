@@ -606,13 +606,49 @@ def open_run(run_dir: Path) -> None:
             RUN.update(state="idle", stage=-1, stages=[], log=[], error="")
 
 
+def calibration(p: dict) -> dict | None:
+    """m/z per pixel for a panel: least-squares fit of each peak's m/z against its bar's x pixel.
+    Times the plot box width, that is the panel's axis range. None without two distinct pixel positions."""
+    pts = [(px[0], mz) for (mz, _), px in zip(p.get("peaks") or [], p.get("peak_px") or []) if px]
+    xs = {x for x, _ in pts}
+    if len(xs) < 2:
+        return None
+    mx = sum(x for x, _ in pts) / len(pts)
+    my = sum(y for _, y in pts) / len(pts)
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    slope = sum((x - mx) * (y - my) for x, y in pts) / sxx
+    box = p.get("plot_box_px")
+    width = (box[2] - box[0]) if box else None
+    lo = my + slope * ((box[0] if box else min(xs)) - mx)
+    return {"mz_per_px": abs(slope), "plot_width_px": width, "axis_from": lo,
+            "axis_to": lo + slope * width if width else None, "n_points": len(pts)}
+
+
+def decimals(v: float) -> int:
+    t = f"{v:.4f}".rstrip("0")
+    return len(t.split(".")[1]) if "." in t else 0
+
+
 def spectrum_detail(sid: str) -> dict | None:
     found = find_panel(sid)
     if not found:
         return None
     image, k, n, p = found
+    cal = calibration(p)
+    sources = p.get("peak_source") or []            # "label" or "bar" per peak, when the extractor records it
+    peaks = peaks_with_px(p)
+    for i, pk in enumerate(peaks):
+        src = sources[i] if i < len(sources) else None
+        pk["source"] = src
+        if src == "label":                          # a printed value is good to half its last digit
+            pk["error"] = 0.5 * 10 ** -decimals(pk["mz"])
+        elif cal:                                   # a bar position is good to about one pixel
+            pk["error"] = cal["mz_per_px"]
+        else:
+            pk["error"] = None
     return {"id": sid, "image": image, "panel": k, "n_panels": n, "plot_box_px": p.get("plot_box_px"),
-            "peaks": peaks_with_px(p), "header": [{"key": h, "value": (p.get("header") or {}).get(h)} for h in HEADER_ORDER],
+            "peaks": peaks, "calibration": cal, "sources_recorded": bool(sources),
+            "header": [{"key": h, "value": (p.get("header") or {}).get(h)} for h in HEADER_ORDER],
             "notes": p.get("notes", ""), "has_image": bool(CFG["images"] and (CFG["images"] / image).exists())}
 
 
