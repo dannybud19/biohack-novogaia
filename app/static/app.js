@@ -79,6 +79,8 @@ async function viewRun() {
     document.getElementById("log").hidden = !logOpen;
     document.getElementById("logbtn").textContent = logOpen ? "Hide the log" : "Show the log";
   };
+  const want = (location.hash.match(/stage=(read|lib1|lib2)/) || [])[1];
+  const wantId = decodeURIComponent((location.hash.match(/[?&]id=([^&]+)/) || [])[1] || "");
   const tick = async () => {
     const r = await api("/api/run");
     chrome({ example: r.example, here: "run" });
@@ -90,8 +92,10 @@ async function viewRun() {
     document.getElementById("stages").innerHTML = r.stages.map((s, i) => {
       const state = s.status === "running" ? "running" : s.status === "waiting" ? "waiting" : s.status;
       const count = s.total ? `, ${n(s.done)} of ${n(s.total)} ${s.unit}` : "";
-      return `<span class="n">${i + 1}</span><span class="${i === cur && r.state === "running" ? "on" : s.status === "waiting" ? "off" : ""}">${s.name}</span><span class="${s.status === "waiting" ? "off" : ""}">${state}${s.status === "running" ? count : ""}${s.detail ? `. ${esc(s.detail)}` : ""}</span>`;
-    }).join("") + `<span class="n">4</span><span class="${r.state === "done" ? "on" : "off"}">Results</span><span class="${r.state === "done" ? "" : "off"}">${r.state === "done" ? `<a href="#/results">ready</a>` : r.state === "failed" ? "not reached" : "waiting"}</span>`;
+      const open = s.status === "done" || (s.status === "skipped" && s.key === "read") || (i < cur && s.status !== "waiting");
+      const name = open || (s.status === "failed") ? `<a href="#/run?stage=${s.key}">${s.name}</a>` : s.name;
+      return `<span class="n">${i + 1}</span><span class="${(want || (r.state === "running" ? STAGES_KEYS[cur] : "")) === s.key ? "on" : s.status === "waiting" ? "off" : ""}">${name}</span><span class="${s.status === "waiting" ? "off" : ""}">${state}${s.status === "running" ? count : ""}${s.detail ? `. ${esc(s.detail)}` : ""}</span>`;
+    }).join("") + `<span class="n">4</span><span class="${r.state === "done" ? (want ? "" : "on") : "off"}">${r.state === "done" ? `<a href="#/results">Results</a>` : "Results"}</span><span class="${r.state === "done" ? "" : "off"}">${r.state === "done" ? `<a href="#/results">ready</a>` : r.state === "failed" ? "not reached" : "waiting"}</span>`;
     const frac = st.total ? Math.min(1, st.done / st.total) : 0;
     document.getElementById("bar").style.width = `${(r.state === "done" ? 1 : frac) * 100}%`;
     document.getElementById("count").textContent = r.state === "failed" ? r.error : `${n(r.stats.spectra)} spectra read so far, ${n(r.stats.lib1)} named by Library 1, ${n(r.stats.lib2)} by Library 2.`;
@@ -99,16 +103,23 @@ async function viewRun() {
     log.textContent = r.log.join("\n") || "No output yet.";
     log.scrollTop = log.scrollHeight;
     // the stage visual: the newest real thing this stage produced
-    const want = (location.hash.match(/stage=(read|lib1|lib2)/) || [])[1];
     const key = want || (r.state === "done" ? "read" : st.key || "read");
-    const v = await api(`/api/stage/${key}`);
+    const v = await api(`/api/stage/${key}${wantId ? `?id=${encodeURIComponent(wantId)}` : ""}`);
     const sig = key + ":" + (v.id || v.reason);
-    if (sig !== shown) { shown = sig; document.getElementById("stage").innerHTML = stageView(key, v, STAGE_LINE[key]); }
+    if (sig !== shown) { shown = sig; document.getElementById("stage").innerHTML = stageNav(key, v, !!want) + stageView(key, v, STAGE_LINE[key]); }
     if (r.state === "running") timer = setTimeout(tick, 900);
   };
   tick();
 }
 
+const STAGES_KEYS = ["read", "lib1", "lib2"];
+// previous and next through everything a stage produced
+function stageNav(key, v, browsing) {
+  if (!v.ids || !v.ids.length || !v.id) return "";
+  const i = v.ids.indexOf(v.id);
+  const link = (j, label) => (j >= 0 && j < v.ids.length ? `<a href="#/run?stage=${key}&id=${encodeURIComponent(v.ids[j])}">${label}</a>` : `<span class="muted">${label}</span>`);
+  return `<p class="data gap">${browsing ? "" : "Newest shown. "}Spectrum ${n(i + 1)} of ${n(v.ids.length)} from this stage. ${link(i - 1, "Previous")}, ${link(i + 1, "next")}${v.id ? `, <a href="#/spectrum/${encodeURIComponent(v.id)}">open ${esc(v.id)}</a>` : ""}.</p>`;
+}
 function stageView(key, v, line) {
   const head = `<p class="prose muted">${line}</p>`;
   if (!v.id) return `${head}<p class="gap">${esc(v.reason || "Nothing to show yet.")}</p>`;
@@ -284,11 +295,12 @@ async function viewSpectrum(id) {
   chrome({ example: r.example, here: "results" });
   if (d.error) { $view.innerHTML = `<p class="prose">Spectrum ${esc(id)} isn't in this run. <a href="#/results">Back to results</a></p>`; return; }
   const hasBoxes = !!d.plot_box_px && d.peaks.some((p) => p.px);
-  $view.innerHTML = `<p class="data muted"><a href="#/results">Results</a></p>
+  $view.innerHTML = `<p class="data muted"><a href="#/results">Results</a>, <a href="#/triage">Triage</a>, <a href="#/run?stage=read&id=${encodeURIComponent(d.id)}">as read during the run</a></p>
     <h1 class="gap">${esc(d.id)}</h1>
     <p class="data muted gap">${esc(d.image)}${d.n_panels > 1 ? `, panel ${"abcdefgh"[d.panel]} of ${d.n_panels}` : ""}, ${d.peaks.length} peaks found</p>
     <p class="gap">Model: ${STATE_LABEL[d.state] || "unknown"}, ${esc(d.why || "")}.</p>
     <div class="actions gap" id="review">${reviewControls(d.review)}</div>
+    <p class="data muted gap" id="keys"></p>
     <div class="two gap2">
       <div>
         ${d.has_image ? `<div class="imgwrap"><canvas id="cv"></canvas></div>
@@ -311,6 +323,27 @@ async function viewSpectrum(id) {
       </div>
     </div>`;
   bindReview(d.id);
+  // keyboard: J next, K previous, C confirm, R reject, space toggles the detections
+  let order = JSON.parse(sessionStorage.getItem("order") || "[]");
+  if (!order.includes(d.id)) { order = (await api("/api/panels")).map((x) => x.id); sessionStorage.setItem("order", JSON.stringify(order)); }
+  const at = order.indexOf(d.id);
+  document.getElementById("keys").innerHTML = `${n(at + 1)} of ${n(order.length)} in the triage order. ${at > 0 ? `<a href="#/spectrum/${encodeURIComponent(order[at - 1])}">Previous</a>` : `<span class="muted">Previous</span>`}, ${at < order.length - 1 ? `<a href="#/spectrum/${encodeURIComponent(order[at + 1])}">next</a>` : `<span class="muted">next</span>`}. J and K move, C confirms, R rejects, space shows or hides the detections.`;
+  const keys = async (e) => {
+    if (e.target.closest("input, select, textarea") && e.key !== " ") return;
+    const k = e.key.toLowerCase();
+    if (k === "j" && at < order.length - 1) location.hash = `#/spectrum/${encodeURIComponent(order[at + 1])}`;
+    else if (k === "k" && at > 0) location.hash = `#/spectrum/${encodeURIComponent(order[at - 1])}`;
+    else if (k === "c" || k === "r") {
+      const status = k === "c" ? "confirmed" : "rejected";
+      await api("/api/review", { id: d.id, status });
+      document.getElementById("review").innerHTML = reviewControls(status);
+    } else if (e.key === " ") {
+      const det = document.getElementById("det");
+      if (det) { e.preventDefault(); det.checked = !det.checked; det.dispatchEvent(new Event("change")); }
+    }
+  };
+  document.addEventListener("keydown", keys);
+  onLeave(() => document.removeEventListener("keydown", keys));
   if (!d.has_image) return;
   const img = new Image(), cv = document.getElementById("cv");
   img.src = `/img/${encodeURIComponent(d.image)}`;

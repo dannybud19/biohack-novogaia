@@ -91,6 +91,9 @@ def log(line: str) -> None:
     with LOCK:
         RUN["log"].append(line.rstrip())
         RUN["log"] = RUN["log"][-300:]
+    if CFG["run_dir"]:                       # kept with the run, so it is still there after a restart
+        with (CFG["run_dir"] / "log.txt").open("a") as fh:
+            fh.write(line.rstrip() + "\n")
 
 
 def latest_run() -> Path | None:
@@ -769,7 +772,9 @@ def run_view() -> dict:
     with LOCK:
         r = json.loads(json.dumps(RUN))
     if r["state"] == "idle" and CFG["run_dir"]:
-        r.update(state="done", stage=2, stages=stages_from_files())
+        saved = run_path("log.txt")
+        r.update(state="done", stage=2, stages=stages_from_files(),
+                 log=saved.read_text().splitlines()[-300:] if saved.exists() else [])
     if r["stage"] == 0 and r["stages"] and r["state"] == "running" and not r["stages"][0]["detail"]:
         r["stages"][0]["done"] = len(panel_files())
     r["stats"] = run_stats()
