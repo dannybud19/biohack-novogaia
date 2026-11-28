@@ -102,4 +102,38 @@ The remaining 25% is judged by hand from the repository and the video, in four e
 
 ## How to reproduce our submission
 
-<!-- Teams: replace this line with your commands. -->
+### 1. Read the spectrum images
+
+Needs [uv](https://docs.astral.sh/uv/) and the Tesseract OCR binary. We used **Tesseract 5.5.5**; other
+versions may read some characters differently.
+
+```bash
+brew install tesseract        # Debian/Ubuntu: apt install tesseract-ocr
+uv sync
+uv run python -m biohack.extract
+```
+
+This reads `data/spectra_images/` and writes `outputs/extracted/<image_id>.json` and
+`submission_files/spectra.mgf` (about 2.5 minutes on an 18-core laptop). No network is used.
+
+It works on any number of images. The command above rebuilds `submission_files/spectra.mgf` from
+whatever is in `data/spectra_images/`, even if the file held more spectra before. To try a few images
+and leave the full results alone, put them in another folder and give both outputs (both are
+required, and neither may be inside `submission_files/` or `outputs/extracted/`):
+
+```bash
+uv run python -m biohack.extract --dir <folder> --out outputs/try --mgf outputs/try.mgf
+```
+
+A run stops with an error, writing nothing, only if Tesseract is missing, if more than half of the
+images give no peaks, or if there are no images.
+
+**`submission_files/spectra.mgf` and git.** The file is tracked, and a run fills it with real data. In
+our working copy it is marked skip-worktree so that data is never committed:
+
+```bash
+git update-index --skip-worktree submission_files/spectra.mgf
+```
+
+The flag is local and does not travel with a clone: set it again after cloning, and check
+`git diff --cached` before any commit that touches `submission_files/`.

@@ -95,3 +95,128 @@ Checks that need no truth data:
 - Constants in `find_panels` and `find_bars` are still partly inline.
 - `calibrate_x` was also edited outside the builder session on 2026-11-28 (a `_tick_points` helper; readings from different OCR scales are no longer pooled). The change was kept; it removed a source of false agreement.
 - `submission_files/spectra.mgf` is tracked by git and now holds extracted data. It is deliberately not committed here.
+
+## 2026-11-28: fixes from TEST_REPORT.md and REVIEW.md
+
+### What changed
+
+| Item | Change |
+|---|---|
+| P0 other folder | `--dir` other than the default needs `--out` and `--mgf`, and refuses paths inside `submission_files/` or `outputs/extracted/` |
+| P0 broken run | Tesseract is checked first. Nothing is written (no JSON, no MGF) if over 10% of panels are empty, or if the MGF would drop to under half its spectra |
+| P1 header | `Product lon` and `ES\|` accepted. Formula repair rewritten: a zero that cannot belong to a count is read as O; impossible formulas are dropped |
+| P1 stacked labels | Tolerance 6 px (or 1 m/z) to 1.5 px from the bar's own printed value; values further away get no peak |
+| P1 hairlines | An isolated bar may step into the next column while its rows stay as dark as the bar |
+| P1 README | Reproduce commands, Tesseract 5.5.5, skip-worktree note |
+| P1 constants | Thresholds named at the top of `extract.py`. Output byte-identical before and after (MGF and 1545 JSON) |
+
+`main()` now returns an exit status, and a `--dir` run with one of the two outputs missing is refused.
+
+### Before and after
+
+| measure | before | after |
+|---|---|---|
+| tests passed / failed (428) | 389 / 39 | 400 / 28 |
+| examples: recall / precision / header | 86% / 93% / 12 of 31 | 86% / 93% / 12 of 31 |
+| real: images with a calibrated panel | 1545 | 1545 |
+| real: panels / empty | 2000 / 0 | 2000 / 0 |
+| real: peaks | 62225 | 62057 |
+| real: PEPMASS fields | 576 | 605 (29 gained, 5 changed, 0 lost) |
+| real: IONMODE fields | 610 | 611 |
+| real: FORMULA fields | 430 | 429 (7 gained, 8 dropped, 21 changed) |
+| real: formulas with an impossible atom count | 28 | 0 |
+| real: spectra with a strong peak over 60 m/z past PEPMASS | 0 of 576 | 0 of 605 |
+| real: spectra with identical peak lists | | 1834 of 2000 |
+| wall clock | 132 s | 132 s |
+
+The impossible-formula count uses the new validity rules. The 168 fewer peaks are stacked-label extras.
+
+### Stacked labels: full or half height
+
+| measure of intensity error on the extra peak | full | half |
+|---|---|---|
+| tester's cluster charts (mean, group of 36) | 0.000 | 0.333 |
+| provided library, pairs within 0.05 m/z (mean) | 0.53 | 0.31 |
+| provided library, pairs within 0.6 m/z (mean) | 0.61 | 0.33 |
+
+**Kept: full height**, as the rule for this round was to decide on the tester's charts. **That test cannot decide
+it:** those charts define every stacked peak as full height. The library rows (every fourth of the first 200,000
+spectra, pairs among the six tallest peaks, aggregate ratios only; median second/first 0.35 to 0.51) favour half.
+Owner to decide; it is the constant `STACKED_HEIGHT`.
+
+### Hairline fix: a mistake caught before release
+
+The first version bridged gaps and looked at neighbouring columns with no darkness test. It climbed grey leader
+lines on straight images (130 bars grew by more than 5% of the plot height; one went from 102 to 813 px). The
+synthetic tests did not show this. With the darkness test, 33 bars differ on the real images.
+
+### Still failing (28 tests)
+
+| group | tests | cause |
+|---|---|---|
+| rotated examples | 7 | recall 78.1% to 84.8% against an 85% line; identical before and after (TEST P2-3) |
+| pale or anti-aliased slate bars | 4 | pixels fall below the ink threshold (TEST P2-5) |
+| inward ticks | 1 | read as bars |
+| header forms not in this round | 16 | LC-ESI sign, CE=40 style energies, spaced or dimer adducts, PEPMASS after an adduct |
+
+`resampled-slate-2px` passed with the loose version of the hairline fix only because it ignored the ink mask.
+
+### Known weaknesses added
+
+1. Leader lines of mid grey (about 111 to 147) count as ink. Where one touches its bar with no gap, the column
+   trace may already climb it. Not measured.
+2. The two write guards apply to small runs too: one empty panel in fewer than ten stops the run, and a few
+   images placed in the default folder beside a full `spectra.mgf` are refused. Use `--dir` with `--out`, `--mgf`.
+3. Stacked labels within 0.02 m/z of the bar's value may be one label read twice (REVIEW). Unchanged.
+
+### Note on `outputs/`
+
+Around 17:01 the contents of `outputs/` were removed by something outside the builder's commands (cause unknown).
+`outputs/extracted/` was regenerated. Other earlier files there were not.
+
+## 2026-11-28: owner decisions on stacked height and guards
+
+Replaces "Owner to decide" and known weakness 2 in the entry above.
+
+| Decision | Change |
+|---|---|
+| Stacked labels | `STACKED_HEIGHT = 0.5` (was 1.0) |
+| Guards | The 10% empty-panel limit and the smaller-MGF refusal are gone. A run stops only if Tesseract is missing or more than half of the processed images give no peaks. A run with no images still writes nothing. `--dir` other than the default still needs `--out` and `--mgf` |
+| README | Describes the new behaviour |
+
+### Results
+
+| measure | result |
+|---|---|
+| tests | 400 passed, 28 failed (the same 28) |
+| examples: recall / precision / header | 86% / 93% / 12 of 31 |
+| real: images with a calibrated panel | 1545 of 1545 |
+| real: panels / empty | 2000 / 0 |
+| real: peaks | 62057, unchanged |
+| real: intensities changed | 433 stacked-label peaks in 275 spectra, each to about half |
+| real: m/z values or header fields changed | none |
+| wall clock | 129 s |
+
+The tester's cluster charts draw every stacked peak at full height, so their error on those extras is now larger
+by construction. Their pass line is a median over all peaks and still passes.
+
+### Rehearsal in a fresh clone, invented images only
+
+| scenario | outcome |
+|---|---|
+| 1 image, then 6 images, in the default folder | succeeds |
+| same, over an MGF holding 2000 spectra | succeeds, MGF replaced |
+| 1 good and 1 blank image | succeeds |
+| 1 good and 2 blank images | stops, MGF unchanged |
+| other folder without `--out` and `--mgf` / with both | refused / succeeds |
+| Tesseract not on PATH | stops with an install message |
+
+### Consequence to check before submitting
+
+Nothing now stops a small run from replacing a full `submission_files/spectra.mgf`. Before zipping the repository,
+confirm it has 2000 blocks: `grep -c '^BEGIN IONS' submission_files/spectra.mgf`.
+
+### Correction
+
+The earlier files in `outputs/` have since reappeared with their original times. `outputs/extracted/` was checked
+after that and matched the current code.
