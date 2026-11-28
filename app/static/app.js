@@ -18,9 +18,10 @@ new MutationObserver(() => {
   requestAnimationFrame(() => { animQueued = false; animate($view); });
 }).observe($view, { childList: true, subtree: true });
 
-function chrome({ example = false, here = "" } = {}) {
-  document.title = example ? "Example run, invented data. Spectra" : "Spectra";
-  document.getElementById("banner").innerHTML = example ? `<div class="example"><b>Example run.</b> Invented data from the organisers' example set, not a real result.</div>` : "";
+function chrome({ example = false, synthetic = false, here = "" } = {}) {
+  document.title = example ? "Example run, invented data. Spectra" : synthetic ? "Synthetic placeholder. Spectra" : "Spectra";
+  document.getElementById("banner").innerHTML = example ? `<div class="example"><b>Example run.</b> Invented data from the organisers' example set, not a real result.</div>`
+    : synthetic ? `<div class="example synthetic"><b>Synthetic placeholder.</b> Made-up spectra and molecules on public PDB structures, standing in until the real results land.</div>` : "";
   document.getElementById("tabs").innerHTML = [["run", "Run"], ["results", "Results"], ["triage", "Triage"]]
     .map(([k, l]) => `<a href="#/${k}" class="${here === k ? "on" : ""}">${l}</a>`).join("");
 }
@@ -48,7 +49,8 @@ async function viewStart() {
           ${s.project.exists ? `<button class="btn lg" id="project">Project data, ${n(s.project.n)} images</button>` : ""}
           ${s.example.n ? `<button class="btn ghost lg" id="example">Try the example</button>` : ""}
         </div>
-        <p class="tiny sp16" id="note">Runs on this machine${s.last_run ? `, <a href="#" id="last">open the last run</a>` : ""}${s.tesseract ? "" : `. Tesseract isn't installed, so real runs stop at reading`}</p>
+        <p class="tiny sp16" id="note">Runs on this machine${s.tesseract ? "" : `. Tesseract isn't installed, so real runs stop at reading`}</p>
+        ${s.runs.length ? `<div class="sp24"><span class="small">Open a run</span><div class="row sp8">${s.runs.slice(0, 6).map((x) => `<button class="chip" data-run="${esc(x.name)}"><span class="dot" style="background:${x.kind === "real" ? "var(--good)" : x.kind === "synthetic" ? "var(--violet)" : "var(--ash)"}"></span>${x.kind === "real" ? "Real" : x.kind === "synthetic" ? "Synthetic" : "Example"}, ${n(x.images)} images <b>${esc(x.name.slice(4, 8))} ${esc(x.name.slice(9, 13))}</b></button>`).join("")}</div></div>` : ""}
       </div>
     </section>`;
   let i = 0, timer = 0, live = null;
@@ -105,7 +107,7 @@ async function viewStart() {
   const bind = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = (e) => { e.preventDefault(); f(); }; };
   bind("project", () => go({ kind: "project" }));
   bind("example", () => go({ kind: "example" }));
-  bind("last", async () => { await api("/api/source", { kind: "last" }); location.hash = "#/results"; });
+  document.querySelectorAll("[data-run]").forEach((b) => (b.onclick = async () => { await api("/api/source", { kind: "run", name: b.dataset.run }); location.hash = "#/results"; }));
 }
 
 // ------------------------------------------------------------------ run
@@ -120,7 +122,7 @@ async function viewRun() {
   onLeave(() => clearTimeout(timer));
   const tick = async () => {
     const r = await api("/api/run");
-    chrome({ example: r.example, here: "run" });
+    chrome({ example: r.example, synthetic: r.synthetic, here: "run" });
     if (r.state === "idle" && !r.run_dir) {
       $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">Nothing has run yet</h2><p class="sp24"><a class="btn fill" href="#/">Start a run</a></p></div>`;
       return;
@@ -207,7 +209,7 @@ function stageView(key, v, r) {
 // ------------------------------------------------------------------ results
 async function viewResults() {
   const r = await api("/api/results");
-  chrome({ example: r.example, here: "results" });
+  chrome({ example: r.example, synthetic: r.synthetic, here: "results" });
   if (!r.run_dir) { $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">No run yet</h2><p class="sp24"><a class="btn fill" href="#/">Start a run</a></p></div>`; return; }
   const s = r.stats, a = r.accuracy, e = a && a.extraction;
   const named = r.molecules.length, l1 = r.molecules.filter((m) => m.candidates[0].source === "Library 1").length, l2 = named - l1;
@@ -228,7 +230,7 @@ async function viewResults() {
 
     <div class="row between sp64"><h2 class="heading">Binders</h2><span class="small">Click a protein to explore it</span></div>
     <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
-      <button class="pcard" data-t="${t.id}" aria-label="Explore protein ${t.id.replace("target_", "")}"><div class="pview" id="pc${i}"></div><span class="explore">Explore</span><div class="pn">Protein ${t.id.replace("target_", "")}</div>
+      <button class="pcard" data-t="${t.id}" aria-label="Explore protein ${t.id.replace("target_", "")}"><div class="pview" id="pc${i}"></div><span class="explore">Explore</span><div class="pn">Protein ${t.id.replace("target_", "")}${r.proteins_from && r.proteins_from[t.id] ? `<span class="tiny" style="display:block;letter-spacing:0">stand-in, PDB ${esc(r.proteins_from[t.id])}</span>` : ""}</div>
         ${t.picks.length ? t.picks.map((p) => { const m = r.molecules.find((x) => x.id === p.spectrum_id); const c = m && m.candidates[0];
           return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b><span class="f">${c ? esc(c.formula) : ""}</span></div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
       </button>`).join("")}</div>
@@ -339,7 +341,7 @@ async function openExplorer(r, target, pickId) {
   ].map(([k, v]) => `<div class="card stat" style="padding:18px"><div class="k">${k}</div><div class="v" style="font-size:32px">${v}</div></div>`).join("");
   el.querySelector("#exPocketMeta").textContent = `${d.pocket_detail.length} residues within ${d.pocket_radius} Å of the centre`;
   el.querySelector("#exResidues").innerHTML = d.pocket_detail.length
-    ? d.pocket_detail.map(([c, r, resn, dist]) => `<button class="chip" data-res="${esc(c)}|${r}" title="${dist} Å from the centre"><span class="dot" style="background:${window.Mol3D.POCKET}"></span>${esc(resn)} ${r}</button>`).join("")
+    ? d.pocket_detail.map(([c, r, resn, dist]) => `<button class="chip" data-res="${esc(c)}|${r}" title="${dist} Å from the centre"><span class="dot" style="background:${window.Mol3D.POCKET}"></span>${esc(resn)} ${r}${d.chains.length > 1 && c ? ` ${esc(c)}` : ""}</button>`).join("")
     : `<span class="small">No pocket recorded for this protein</span>`;
   el.querySelectorAll("[data-res]").forEach((b) => (b.onclick = () => { const [c, r] = b.dataset.res.split("|"); ctl.pause(); ctl.focusResidue(c, +r); }));
   el.querySelector("#exPocket").onclick = () => { ctl.pause(); ctl.focusPocket(); };
@@ -394,7 +396,7 @@ async function showEvidence(target, sid) {
 const T = JSON.parse(sessionStorage.getItem("triage") || "null") || { state: "all", layout: "all", format: "all", header: "all", review: "all" };
 async function viewTriage() {
   const [rows, run] = await Promise.all([api("/api/panels"), api("/api/run")]);
-  chrome({ example: run.example, here: "triage" });
+  chrome({ example: run.example, synthetic: run.synthetic, here: "triage" });
   if (!rows.length) { $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">Nothing to review yet</h2><p class="sp24"><a class="btn fill" href="#/">Start a run</a></p></div>`; return; }
   const list = rows.filter((x) => ["state", "layout", "format", "header", "review"].every((k) => T[k] === "all" || x[k] === T[k]));
   sessionStorage.setItem("order", JSON.stringify(list.map((x) => x.id)));
@@ -448,7 +450,7 @@ async function viewTriage() {
 }
 
 // ------------------------------------------------------------------ spectrum detail
-const fmtErr = (e) => (e >= 0.01 ? e.toFixed(2) : e >= 0.0001 ? e.toFixed(4) : e.toExponential(0));
+const fmtErr = (e) => (e >= 0.01 ? e.toFixed(2) : e.toFixed(Math.min(8, Math.ceil(-Math.log10(e)) + 1)).replace(/0+$/, ""));
 function reviewControls(state) {
   return `<span class="small">Your call</span><span class="chip ${state === "confirmed" ? "on" : ""}" data-review="confirmed"><span class="dot d-hit"></span>Confirm <kbd>C</kbd></span>
     <span class="chip ${state === "rejected" ? "on" : ""}" data-review="rejected"><span class="dot" style="background:var(--critical)"></span>Reject <kbd>R</kbd></span>
@@ -456,7 +458,7 @@ function reviewControls(state) {
 }
 async function viewSpectrum(id) {
   const [d, r] = await Promise.all([api(`/api/spectrum/${encodeURIComponent(id)}`), api("/api/run")]);
-  chrome({ example: r.example, here: "triage" });
+  chrome({ example: r.example, synthetic: r.synthetic, here: "triage" });
   if (d.error) { $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">${r.run_dir ? `${esc(id)} isn't in this run` : "No run is open"}</h2><p class="sp24"><a class="btn fill" href="#/${r.run_dir ? "triage" : ""}">${r.run_dir ? "Back to triage" : "Start a run"}</a></p></div>`; return; }
   let order = JSON.parse(sessionStorage.getItem("order") || "[]");
   if (!order.includes(d.id)) { order = (await api("/api/panels")).map((x) => x.id); sessionStorage.setItem("order", JSON.stringify(order)); }

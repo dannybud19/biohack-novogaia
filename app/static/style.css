@@ -57,6 +57,7 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 /* the example banner */
 .example { background: var(--ink); color: #fff; text-align: center; font-size: 13px; padding: 9px 16px; letter-spacing: .02em; }
 .example b { font-weight: 600; }
+.example.synthetic { background: #2a2fbf; }
 
 /* cards */
 .card { background: var(--taupe); border-radius: 22px; padding: 28px; }

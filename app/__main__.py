@@ -55,6 +55,7 @@ STAGES = [
     {"key": "lib1", "name": "Matching Library 1", "unit": "spectra"},
     {"key": "lib2", "name": "Matching Library 2", "unit": "spectra"},
 ]
+DEFAULTS = {"data": CFG["data"], "cache": CFG["cache"]}
 RUN = {"state": "idle", "stage": -1, "stages": [], "log": [], "error": "", "example": False}
 LOCK = threading.Lock()
 MEMO: dict = {}            # per-process caches: library records, candidates, stage views
@@ -85,6 +86,28 @@ def run_path(name: str) -> Path | None:
 
 def is_example() -> bool:
     return bool(CFG["run_dir"] and CFG["run_dir"].name.endswith("-example"))
+
+
+def run_meta() -> dict:
+    f = run_path("run.json")
+    try:
+        return json.loads(f.read_text()) if f and f.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def is_synthetic() -> bool:
+    return bool(run_meta().get("synthetic"))
+
+
+def list_runs() -> list[dict]:
+    out = []
+    for p in sorted(RUNS.glob("*"), reverse=True) if RUNS.is_dir() else []:
+        if not (p / "extracted").is_dir():
+            continue
+        kind = "synthetic" if p.name.endswith("-synthetic") else "example" if p.name.endswith("-example") else "real"
+        out.append({"name": p.name, "kind": kind, "images": sum(1 for _ in (p / "extracted").glob("*.json"))})
+    return out
 
 
 def log(line: str) -> None:
@@ -156,9 +179,10 @@ def peaks_with_px(p: dict) -> list[dict]:
 
 def library_records():
     """The Library 1 cache written by biohack.match (precursor, mode, smiles, ik14, name, mz, sqrt-int, norm)."""
-    if "lib" not in MEMO:
-        MEMO["lib"] = pickle.loads(CFG["cache"].read_bytes()) if CFG["cache"].exists() else None
-    return MEMO["lib"]
+    key = ("lib", str(CFG["cache"]))
+    if key not in MEMO:
+        MEMO[key] = pickle.loads(CFG["cache"].read_bytes()) if CFG["cache"].exists() else None
+    return MEMO[key]
 
 
 def pair_peaks(q: list, lib_mz, lib_w, tol: float = L1_TOL) -> list[list[int]]:
@@ -222,14 +246,15 @@ def view_lib1(sid: str | None) -> dict:
 # --------------------------------------------------------------------------- Library 2 view
 
 def candidates():
-    if "cands" not in MEMO:
-        path = CFG["data"] / "candidates" / "candidates.csv"
+    path = CFG["data"] / "candidates" / "candidates.csv"
+    key = ("cands", str(path))
+    if key not in MEMO:
         if not path.exists():
-            MEMO["cands"] = None
+            MEMO[key] = None
         else:
             from biohack.library2 import load_candidates
-            MEMO["cands"], _ = load_candidates(path)
-    return MEMO["cands"]
+            MEMO[key], _ = load_candidates(path)
+    return MEMO[key]
 
 
 def view_lib2(sid: str | None) -> dict:
@@ -415,7 +440,7 @@ def pockets() -> dict:
 
 def protein(target: str) -> dict | None:
     """Protein atoms for the 3D view: [x, y, z, element code, in pocket]. Waters and bound molecules left out."""
-    key = ("protein", target)
+    key = ("protein", str(CFG["data"]), target)
     if key in MEMO:
         return MEMO[key]
     path = CFG["data"] / "proteins" / f"{target}.pdb"
@@ -536,10 +561,17 @@ def ligand3d(smiles: str) -> dict | None:
     return mol3d(Chem.RemoveHs(mol))
 
 
+def pose_path(target: str) -> Path | None:
+    for d in (run_path("poses"), CFG["submission"] / "poses"):
+        if d and (d / f"{target}.sdf").exists():
+            return d / f"{target}.sdf"
+    return None
+
+
 def pose(target: str) -> dict | None:
     """The docked binder, in the protein's frame, when docking has written one."""
-    path = CFG["submission"] / "poses" / f"{target}.sdf"
-    if not path.exists():
+    path = pose_path(target)
+    if not path:
         return None
     from rdkit import Chem, RDLogger
     RDLogger.DisableLog("rdApp.*")
@@ -766,7 +798,8 @@ def run_real() -> None:
     else:
         snippet = ("import biohack.run_library1 as m, biohack.match as mm; from pathlib import Path; "
                    f"mm.LIBRARY_PATH = Path({str(CFG['data'] / 'ms_database' / 'library.mgf')!r}); "
-                   f"m.INPUT_DIR = Path({str(rd / 'extracted')!r}); m.OUTPUT_FILE = Path({str(rd / 'ids_library1.csv')!r}); m.main()")
+                   f"m.INPUT_DIR = Path({str(rd / 'extracted')!r}); m.OUTPUT_FILE = Path({str(rd / 'ids_library1.csv')!r}); "
+                   f"m.CHECKPOINT_FILE = Path({str(rd / 'ids_library1.checkpoint.csv')!r}); m.STATE_FILE = Path({str(rd / 'ids_library1.progress.json')!r}); m.main()")
         if stream([py, "-c", snippet]):
             return fail(1, "Library 1 stopped with an error. The log has the details.")
         stage_set(1, status="done", done=panels)
@@ -863,7 +896,9 @@ def stages_from_files() -> list[dict]:
 def open_run(run_dir: Path) -> None:
     """Point the app at a finished run, and at the images it read."""
     CFG["run_dir"] = run_dir
-    meta = json.loads((run_dir / "run.json").read_text()) if (run_dir / "run.json").exists() else {}
+    meta = run_meta()
+    CFG["data"] = Path(meta["data"]) if meta.get("data") else DEFAULTS["data"]
+    CFG["cache"] = Path(meta["cache"]) if meta.get("cache") else DEFAULTS["cache"]
     CFG["images"] = Path(meta["images"]) if meta.get("images") else (
         EXAMPLE / "example_spectra" if run_dir.name.endswith("-example") else project_images())
     with LOCK:
@@ -930,6 +965,7 @@ def run_view() -> dict:
         r["stages"][0]["done"] = len(panel_files())
     r["stats"] = run_stats()
     r["example"] = is_example()
+    r["synthetic"] = is_synthetic()
     r["run_dir"] = str(CFG["run_dir"] or "")
     return r
 
@@ -960,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             f = (STATIC / path[len("/static/"):]).resolve()
             if STATIC.resolve() in f.parents and f.is_file():
-                ctype = {".js": "text/javascript", ".css": "text/css"}.get(f.suffix, "application/octet-stream")
+                ctype = {".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".txt": "text/plain"}.get(f.suffix, "application/octet-stream")
                 return self._send(f.read_bytes(), ctype + "; charset=utf-8")
         if path.startswith("/img/"):
             f = (CFG["images"] or Path(".")) / Path(path[5:]).name     # basename only: no path escapes
@@ -976,7 +1012,7 @@ class Handler(BaseHTTPRequestHandler):
                 "example": {"n": len(image_files(EXAMPLE / "example_spectra")),
                             "peaks": [b["peaks"] for b in parse_mgf(EXAMPLE / "spectra.mgf")]},
                 "last_run": str(last) if last else "", "tesseract": bool(shutil.which("tesseract")),
-                "run_state": RUN["state"], "run_dir": str(CFG["run_dir"] or ""),
+                "run_state": RUN["state"], "run_dir": str(CFG["run_dir"] or ""), "runs": list_runs(),
             })
         if path == "/api/run":
             return self._json(run_view())
@@ -998,11 +1034,16 @@ class Handler(BaseHTTPRequestHandler):
             text = protein_pdb(Path(path).stem)
             return self._send(text.encode(), "text/plain; charset=utf-8") if text else self._send(b"", "text/plain", 404)
         if path.startswith("/api/pose/") and path.endswith(".sdf"):
-            f = CFG["submission"] / "poses" / Path(path).name
-            return self._send(f.read_bytes(), "text/plain") if f.exists() else self._send(b"", "text/plain", 404)
+            f = pose_path(Path(path).stem)
+            if not f:
+                return self._send(b"", "text/plain", 404)
+            text = f.read_text().rstrip()
+            if "$$$$" not in text:                  # a bare molfile; 3Dmol's SDF reader wants the record end
+                text += "\n$$$$"
+            return self._send((text + "\n").encode(), "text/plain")
         if path == "/api/ligand.sdf":
             text = ligand_sdf(arg("smiles") or "")
-            return self._send(text.encode(), "text/plain") if text else self._send(b"", "text/plain", 404)
+            return self._send((text.rstrip() + "\n$$$$\n").encode(), "text/plain") if text else self._send(b"", "text/plain", 404)
         if path == "/api/hero":
             return self._json(hero())
         if path.startswith("/api/protein/"):
@@ -1021,7 +1062,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._json({"error": f"Couldn't assemble the evidence: {exc!r}"})
         if path == "/api/results":
-            return self._json({"example": is_example(), "run_dir": str(CFG["run_dir"] or ""),
+            return self._json({"example": is_example(), "synthetic": is_synthetic(), "proteins_from": run_meta().get("proteins"), "run_dir": str(CFG["run_dir"] or ""),
                                "stats": run_stats(), "molecules": molecules(), "binding": binding(),
                                "checks": export_checks(), "accuracy": accuracy()})
         self._send(b"not found", "text/plain", 404)
@@ -1079,9 +1120,19 @@ def main(argv=None) -> None:
     ap.add_argument("--data", type=Path, default=CFG["data"], help="the challenge data folder")
     ap.add_argument("--cache", type=Path, default=CFG["cache"], help="Library 1 cache from biohack.match")
     ap.add_argument("--scores", type=Path, default=Path("docs/scores.md"), help="score log from biohack.evaluate")
+    ap.add_argument("--run", help="run folder name under outputs/runs to open first")
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args(argv)
     CFG.update(data=a.data, cache=a.cache, scores=a.scores)
+    DEFAULTS.update(data=a.data, cache=a.cache)
+    # open a run straight away: the newest real one, else the synthetic placeholder
+    runs = list_runs()
+    pick = next((r for r in runs if r["kind"] == "real"), None) or next((r for r in runs if r["kind"] == "synthetic"), None)
+    if a.run:
+        pick = next((r for r in runs if r["name"] == a.run), pick)
+    if pick:
+        open_run(RUNS / pick["name"])
+        print(f"Opened {pick['kind']} run {pick['name']}")
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     url = f"http://127.0.0.1:{a.port}/"
     print(f"Spectra running at {url}  (Ctrl+C to stop)")

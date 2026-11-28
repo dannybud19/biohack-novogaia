@@ -31,7 +31,8 @@
     const chainIx = Object.fromEntries(Object.keys(span).map((c, i) => [c, i]));
     const pocketSet = new Set((s.pocket_residues || []).map(([c, r]) => `${c}:${r}`));
     const inPocket = (a) => pocketSet.has(`${(a.chain || "").trim()}:${a.resi}`) || pocketSet.has(`:${a.resi}`);
-    const pocketSel = { predicate: inPocket };
+    const pocketSel = { model, predicate: inPocket };
+    const all = { model };
     let colour = "position", style = "cartoon", label = null, spinning = false;
 
     const colourOf = (a) => {
@@ -42,15 +43,15 @@
     };
     const paint = () => {
       v.removeAllSurfaces();
-      v.setStyle({}, {});
-      if (style === "sticks") v.setStyle({}, { stick: { radius: 0.14, colorfunc: colourOf } });
-      else v.setStyle({}, { cartoon: { colorfunc: colourOf, thickness: compact ? 0.55 : 0.45, arrows: true } });
+      v.setStyle(all, {});
+      if (style === "sticks") v.setStyle(all, { stick: { radius: 0.14, colorfunc: colourOf } });
+      else v.setStyle(all, { cartoon: { colorfunc: colourOf, thickness: compact ? 0.55 : 0.45, arrows: true } });
       if (pocketSet.size) {
         v.setStyle(pocketSel, style === "sticks" ? { stick: { radius: 0.2, colorscheme: POCKET_STICKS } } : { cartoon: { color: POCKET, thickness: 0.6, arrows: true } });
         if (!compact) v.addStyle({ ...pocketSel, not: { atom: ["N", "C", "O"] } }, { stick: { radius: 0.16, colorscheme: POCKET_STICKS } });
       }
       if (style === "surface") {
-        v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 0.92, colorfunc: colourOf }, {});
+        v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 0.92, colorfunc: colourOf }, all);
       } else if (!compact && pocketSet.size) {
         v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 0.32, color: POCKET }, pocketSel);
       }
@@ -94,7 +95,7 @@
         if (a) label = v.addLabel(`${a.resn} ${a.resi}`, { position: a, backgroundColor: "#1a1714", backgroundOpacity: 0.85, fontColor: "#fff", fontSize: 12, inFront: true });
         v.render();
       },
-      reset() { v.zoomTo({}, 600); },
+      reset() { v.zoomTo(all, 600); },
       pause() { if (spinning) { v.spin(false); spinning = false; } },
       resume() { if (!reduce && !spinning) { v.spin("y", compact ? 0.35 : 0.2); spinning = true; } },
       stats() {
@@ -103,7 +104,7 @@
         return { residues: ca.length, helix: ca.length ? h / ca.length : 0, sheet: ca.length ? sh / ca.length : 0, chains: Object.keys(span).length };
       },
     };
-    v.zoomTo();
+    v.zoomTo(all);
     v.render();
     ctl.resume();
     return ctl;
