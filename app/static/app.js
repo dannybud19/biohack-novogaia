@@ -172,6 +172,7 @@ async function viewResults() {
   $view.innerHTML = `
     <h1>Results</h1>
     <p class="prose gap">${n(s.spectra)} spectra read from ${n(s.images)} images, ${n(s.with_peaks)} with peaks. ${r.example ? `${n(r.molecules.length)} molecules from the answer key.` : `${n(s.lib1)} named by Library 1, ${n(s.lib2)} by Library 2.`}</p>
+    ${accuracyLine(r.accuracy)}
     <section class="section"><h2>Binders</h2>
       ${r.binding.has_rows ? `<table class="gap"><thead><tr><th>Protein</th><th>Rank 1</th><th>Rank 2</th><th>Rank 3</th></tr></thead><tbody>
         ${r.binding.targets.map((t) => `<tr><td>${esc(t.id.replace("target_", "Protein "))}</td>${[0, 1, 2].map((k) => `<td>${t.picks[k] ? `<a href="#/spectrum/${encodeURIComponent(t.picks[k].spectrum_id)}">${esc(t.picks[k].spectrum_id)}</a>` : `<span class="muted">none</span>`}</td>`).join("")}</tr>`).join("")}
@@ -187,6 +188,24 @@ async function viewResults() {
       <p class="data muted gap">This run is in ${esc(r.run_dir)}/. The submission is always rebuilt by the pipeline, never edited here.</p>
     </section>`;
 }
+
+// how much to trust a result: measured numbers only, with where they came from
+const pc = (x) => (x == null ? "not measured" : `${(x * 100).toFixed(1)} per cent`);
+function accuracyLine(a) {
+  if (!a || !a.extraction) return `<p class="data muted gap">No accuracy measurements found. The extractor's test report records them in docs/extractor/TEST_REPORT.md.</p>`;
+  const e = a.extraction, stale = a.extractor_now && e.commit && !a.extractor_now.startsWith(e.commit);
+  return `<p class="data gap">Reading accuracy, measured on ${n(e.n_charts)} charts with known answers in ${e.n_styles} styles: recall ${pc(e.recall)}, precision ${pc(e.precision)}, median m/z error ${e.mz_med ?? "not measured"}. ${e.below_line} styles fall below the 95 per cent line. Molecule top-1 ${a.top1 ? `${pc(a.top1.value)} on ${esc(a.top1.label || "the test set")}` : "not measured yet"}.</p>
+    <p class="data muted">Measured on extractor ${esc(e.commit)}, ${esc(e.date)}${stale ? `. The extractor has changed since (now ${esc(a.extractor_now)}), so these numbers may be out of date` : ""}. <button class="link" id="bystyle">Accuracy by image style</button></p>
+    <div id="styles" hidden class="gap">
+      <table class="data"><thead><tr><th>Style, hardest first</th><th>recall</th><th>precision</th><th>median m/z error</th><th>95th percentile m/z error</th></tr></thead><tbody>
+      ${a.styles.map((x) => `<tr><td>${esc(x.style)}</td><td>${pc(x.recall)}</td><td>${pc(x.precision)}</td><td>${x.mz_med ?? "none found"}</td><td>${x.mz_p95 ?? "none found"}</td></tr>`).join("")}
+      </tbody></table>
+      <p class="data muted gap">Charts drawn from made-up spectra so every true value is known. Source: ${a.sources.map(esc).join(", ")}.</p>
+    </div>`;
+}
+document.addEventListener("click", (e) => {
+  if (e.target.id === "bystyle") { const t = document.getElementById("styles"); t.hidden = !t.hidden; e.target.textContent = t.hidden ? "Accuracy by image style" : "Hide accuracy by image style"; }
+});
 
 // ------------------------------------------------------------------ spectrum detail: the image and what was found on it
 async function viewSpectrum(id) {

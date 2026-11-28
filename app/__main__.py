@@ -100,9 +100,10 @@ def latest_run() -> Path | None:
 
 def fnum(v) -> float | None:
     try:
-        return float(str(v).split()[0])
+        x = float(str(v).split()[0])
     except (TypeError, ValueError, IndexError):
         return None
+    return x if x == x and x not in (float("inf"), float("-inf")) else None     # nan is not valid JSON
 
 
 # --------------------------------------------------------------------------- extracted panels
@@ -365,6 +366,74 @@ def export_checks() -> list[dict]:
     return checks
 
 
+def md_tables(text: str) -> list[tuple[str, list[dict]]]:
+    """Every markdown table in a file, with the heading above it."""
+    out, heading, rows, cols = [], "", None, None
+    for line in text.splitlines() + [""]:
+        if line.startswith("#"):
+            heading = line.lstrip("# ").strip()
+        if line.startswith("|"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if cols is None:
+                cols, rows = cells, []
+            elif not set("".join(cells)) <= set("-: "):
+                rows.append(dict(zip(cols, cells)))
+        elif cols is not None:
+            out.append((heading, rows))
+            cols = rows = None
+    return out
+
+
+def pct(v) -> float | None:
+    v = str(v).strip().rstrip("%")
+    try:
+        x = float(v)
+    except ValueError:
+        return None
+    return x / 100 if x > 1 or str(v).endswith("%") else x
+
+
+def accuracy() -> dict:
+    """Measured accuracy, read from the files where the team records it. Nothing is estimated here."""
+    out = {"extraction": None, "styles": [], "top1": None, "sources": []}
+    report = Path("docs/extractor/TEST_REPORT.md")
+    if report.exists():
+        text = report.read_text()
+        for heading, rows in md_tables(text):
+            if heading.lower().startswith("scores per synthetic style") and rows:
+                styles = [{"style": r["style"], "recall": pct(r["recall"]), "precision": pct(r["precision"]),
+                           "mz_med": fnum(r.get("med dmz")), "mz_p95": fnum(r.get("p95 dmz"))} for r in rows]
+                ok = [x for x in styles if x["recall"] is not None]
+                med = sorted(x["mz_med"] for x in ok if x["mz_med"] == x["mz_med"] and x["mz_med"] is not None)
+                seeds = re.search(r"(\d+) seeds per style", text)
+                commit = re.search(r"Code tested: `[^`]+` at commit `(\w+)`", text)
+                date = re.search(r"Date: ([0-9-]+)", text)
+                out["styles"] = sorted(styles, key=lambda x: (x["recall"] if x["recall"] is not None else -1))
+                out["extraction"] = {
+                    "recall": sum(x["recall"] for x in ok) / len(ok), "precision": sum(x["precision"] for x in ok) / len(ok),
+                    "mz_med": med[len(med) // 2] if med else None, "n_styles": len(styles),
+                    "n_charts": len(styles) * int(seeds.group(1)) if seeds else None,
+                    "below_line": sum(1 for x in ok if x["recall"] < 0.95 or x["precision"] < 0.95),
+                    "commit": commit.group(1) if commit else "", "date": date.group(1) if date else "",
+                }
+                out["sources"].append(str(report))
+    scores = CFG.get("scores")
+    if scores and scores.exists():                      # docs/scores.md from biohack.evaluate, when present
+        for heading, rows in md_tables(scores.read_text()):
+            valid = [r for r in rows if (fnum(r.get("coverage")) or 0) > 0 or r.get("kind") == "ids"]
+            for r in valid:
+                if r.get("kind") == "ids" and fnum(r.get("top1")) is not None:
+                    out["top1"] = {"value": fnum(r["top1"]), "n": r.get("n"), "time": r.get("time"), "label": r.get("label")}
+            ext = [r for r in valid if r.get("kind") == "extraction"]
+            if ext:
+                r = ext[-1]
+                out["evaluate"] = {k: fnum(r.get(k)) for k in ("recall", "precision", "mz_med", "n")} | {"time": r.get("time"), "label": r.get("label")}
+        out["sources"].append(str(scores))
+    head = subprocess.run(["git", "log", "-1", "--format=%h", "--", "src/biohack/extract.py"], capture_output=True, text=True)
+    out["extractor_now"] = head.stdout.strip()
+    return out
+
+
 def run_stats() -> dict:
     panels = list(iter_panels())
     return {"spectra": len(panels), "images": len({x[0] for x in panels}),
@@ -621,7 +690,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/results":
             return self._json({"example": is_example(), "run_dir": str(CFG["run_dir"] or ""),
                                "stats": run_stats(), "molecules": molecules(), "binding": binding(),
-                               "checks": export_checks()})
+                               "checks": export_checks(), "accuracy": accuracy()})
         self._send(b"not found", "text/plain", 404)
 
     def do_POST(self):
@@ -665,9 +734,10 @@ def main(argv=None) -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--data", type=Path, default=CFG["data"], help="the challenge data folder")
     ap.add_argument("--cache", type=Path, default=CFG["cache"], help="Library 1 cache from biohack.match")
+    ap.add_argument("--scores", type=Path, default=Path("docs/scores.md"), help="score log from biohack.evaluate")
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args(argv)
-    CFG.update(data=a.data, cache=a.cache)
+    CFG.update(data=a.data, cache=a.cache, scores=a.scores)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     url = f"http://127.0.0.1:{a.port}/"
     print(f"Spectra running at {url}  (Ctrl+C to stop)")
