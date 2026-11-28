@@ -1,7 +1,7 @@
-// SVG plots for spectra. Every mark is drawn from a value passed in; nothing here is random.
-// Greyscale only, per docs/DESIGN.md: ink for data, mid grey for the comparison side.
+// SVG plots for spectra, drawn from real values only, with eased motion.
+// Ink: read from the image. Violet: Library 1 (measured). Orange: Library 2 (predicted).
 (() => {
-  const INK = "#0C0C0C", MUTED = "#8A8C8F", RULE = "#E2E3E5", FAINT = "#D4D5D7";
+  const INK = "#1a1714", GRAPHITE = "#44403b", ASH = "#a59f97", STONE = "#ebe8e4", VIOLET = "#0447ff", EMBER = "#ff4704";
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
   function niceStep(range) {
@@ -13,121 +13,114 @@
     const x0 = lo - span * 0.05, x1 = hi + span * 0.05;
     return { X: (m) => padL + ((m - x0) / (x1 - x0)) * (W - padL - padR), x0, x1 };
   }
-  function ticks(sc, y, W) {
+  function ticks(sc, y) {
     const step = niceStep(sc.x1 - sc.x0);
     let s = "";
-    for (let m = Math.ceil(sc.x0 / step) * step; m <= sc.x1; m += step) {
+    for (let m = Math.ceil(sc.x0 / step) * step; m <= sc.x1; m += step)
       s += `<text x="${sc.X(m).toFixed(1)}" y="${y}" text-anchor="middle" class="tick">${+m.toFixed(4)}</text>`;
-    }
     return s;
   }
+  // a stick that grows from y0 to y1 when animated
+  const stick = (x, y0, y1, color, w, delay, title) =>
+    `<line x1="${x}" x2="${x}" y1="${y0}" y2="${y0}" data-to="${y1.toFixed(1)}" data-delay="${delay}" stroke="${color}" stroke-width="${w}" stroke-linecap="round"><title>${title}</title></line>`;
 
-  // One spectrum. opts.reveal staggers the sticks in m/z order, the order a bar-by-bar reader meets them.
-  function spectrum(peaks, { width = 720, height = 260, reveal = false, label = true, highlight = null } = {}) {
-    if (!peaks.length) return `<p class="data muted">No peaks in this spectrum.</p>`;
-    const padL = 36, padR = 12, padT = 20, padB = 26, base = height - padB;
+  function spectrum(peaks, { width = 760, height = 260, label = 5, color = INK } = {}) {
+    if (!peaks.length) return `<div class="empty-plot">No peaks in this spectrum</div>`;
+    const padL = 34, padR = 12, padT = 22, padB = 26, base = height - padB;
     const sc = xScale(peaks.map((p) => p[0]), width, padL, padR);
     const Y = (v) => base - v * (base - padT);
-    const order = peaks.map((p, i) => i).sort((a, b) => peaks[a][0] - peaks[b][0]);
-    const top = [...peaks.keys()].sort((a, b) => peaks[b][1] - peaks[a][1]).slice(0, 5);
-    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="Spectrum with ${peaks.length} peaks">`;
-    s += `<line x1="${padL}" x2="${width - padR}" y1="${base + 0.5}" y2="${base + 0.5}" stroke="${RULE}"/>`;
-    s += `<text x="${padL - 6}" y="${Y(1) + 4}" text-anchor="end" class="tick">100</text><text x="${padL - 6}" y="${base + 4}" text-anchor="end" class="tick">0</text>`;
+    const order = peaks.map((_, i) => i).sort((a, b) => peaks[a][0] - peaks[b][0]);
+    const top = new Set([...peaks.keys()].sort((a, b) => peaks[b][1] - peaks[a][1]).slice(0, label));
+    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="Spectrum with ${peaks.length} peaks">`;
+    [0.5, 1].forEach((v) => (s += `<line x1="${padL}" x2="${width - padR}" y1="${Y(v)}" y2="${Y(v)}" stroke="${STONE}"/>`));
+    s += `<line x1="${padL}" x2="${width - padR}" y1="${base + 0.5}" y2="${base + 0.5}" stroke="#d8d3cd"/>`;
+    s += `<text x="${padL - 8}" y="${Y(1) + 4}" text-anchor="end" class="tick">100</text><text x="${padL - 8}" y="${Y(0.5) + 4}" text-anchor="end" class="tick">50</text>`;
     order.forEach((i, rank) => {
       const [mz, it] = peaks[i], x = sc.X(mz).toFixed(1);
-      const seq = reveal ? ` class="seq" data-delay="${rank * 70}"` : "";
-      s += `<g${seq}><line x1="${x}" x2="${x}" y1="${base}" y2="${Y(it).toFixed(1)}" stroke="${highlight === i ? INK : INK}" stroke-width="${highlight === i ? 3 : 1.5}"/>`;
-      if (label && top.includes(i)) s += `<text x="${x}" y="${(Y(it) - 6).toFixed(1)}" text-anchor="middle" class="val">${mz.toFixed(2)}</text>`;
-      s += `<title>m/z ${mz.toFixed(4)}, intensity ${(it * 100).toFixed(1)}%</title></g>`;
+      s += stick(x, base, Y(it), color, 2, rank * 18, `m/z ${mz.toFixed(4)}, ${(it * 100).toFixed(1)}%`);
+      if (top.has(i)) s += `<text x="${x}" y="${(Y(it) - 8).toFixed(1)}" text-anchor="middle" class="val" data-fade data-delay="${400 + rank * 18}">${mz.toFixed(2)}</text>`;
     });
-    s += ticks(sc, height - 6, width) + `</svg>`;
-    return s;
+    return s + ticks(sc, height - 6) + `</svg>`;
   }
 
-  // Query above the axis, reference mirrored below. pairs = [[queryIndex, refIndex], ...] tie together in turn.
-  function mirror(query, ref, pairs, { width = 720, height = 340, topLabel = "query", bottomLabel = "reference" } = {}) {
-    const padL = 36, padR = 12, mid = height / 2, half = mid - 24;
+  function mirror(query, ref, pairs, { width = 760, height = 320, topLabel = "Read from the image", bottomLabel = "Library spectrum" } = {}) {
+    const padL = 34, padR = 12, mid = height / 2, half = mid - 30;
     const sc = xScale([...query.map((p) => p[0]), ...ref.mz], width, padL, padR);
-    const pairedQ = new Map(pairs.map(([q, r], k) => [q, k])), pairedR = new Map(pairs.map(([q, r], k) => [r, k]));
-    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="Query spectrum above, reference below, ${pairs.length} matched peaks">`;
-    s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="${RULE}"/>`;
-    s += `<text x="${padL}" y="12" class="tick">${esc(topLabel)}</text><text x="${padL}" y="${height - 4}" class="tick">${esc(bottomLabel)}</text>`;
+    const pq = new Set(pairs.map((p) => p[0])), pr = new Set(pairs.map((p) => p[1]));
     const maxR = Math.max(...ref.int, 1e-9);
-    query.forEach(([mz, it], i) => {
-      const x = sc.X(mz).toFixed(1), k = pairedQ.get(i);
-      s += `<line x1="${x}" x2="${x}" y1="${mid}" y2="${(mid - it * half).toFixed(1)}" stroke="${k === undefined ? MUTED : INK}" stroke-width="1.5" ${k !== undefined ? `class="seq" data-delay="${400 + k * 140}"` : ""}><title>query m/z ${mz.toFixed(4)}</title></line>`;
-    });
-    ref.mz.forEach((mz, j) => {
-      const x = sc.X(mz).toFixed(1), k = pairedR.get(j), v = ref.int[j] / maxR;
-      s += `<line x1="${x}" x2="${x}" y1="${mid}" y2="${(mid + v * half).toFixed(1)}" stroke="${k === undefined ? FAINT : MUTED}" stroke-width="1.5"><title>reference m/z ${mz.toFixed(4)}</title></line>`;
-    });
-    pairs.forEach(([qi, rj], k) => {      // the tie: a dot on the axis where the two meet
+    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="${pairs.length} matched peaks">`;
+    s += `<text x="${padL}" y="14" class="cap">${esc(topLabel)}</text><text x="${padL}" y="${height - 8}" class="cap">${esc(bottomLabel)}</text>`;
+    s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="#d8d3cd"/>`;
+    query.forEach(([mz, it], i) => (s += stick(sc.X(mz).toFixed(1), mid, mid - it * half, pq.has(i) ? INK : ASH, 2, i * 25, `m/z ${mz.toFixed(4)}`)));
+    ref.mz.forEach((mz, j) => (s += stick(sc.X(mz).toFixed(1), mid, mid + (ref.int[j] / maxR) * half, pr.has(j) ? VIOLET : "#c9c2f5", 2, 150 + j * 25, `library m/z ${mz.toFixed(4)}`)));
+    pairs.forEach(([qi, rj], k) => {
       const x = ((sc.X(query[qi][0]) + sc.X(ref.mz[rj])) / 2).toFixed(1);
-      s += `<circle cx="${x}" cy="${mid}" r="3" fill="${INK}" class="seq" data-delay="${400 + k * 140}"/>`;
+      s += `<circle cx="${x}" cy="${mid}" r="0" data-r="4" data-delay="${700 + k * 120}" fill="${VIOLET}" stroke="#fdfcfc" stroke-width="2"/>`;
     });
-    s += ticks(sc, height - 16, width).replace(/class="tick"/g, 'class="tick" dy="0"');
     return s + `</svg>`;
   }
 
-  // Observed above, predicted fragments below as ticks; matched fragments drawn in ink.
-  function fragments(observed, predicted, matchedMz, { width = 720, height = 300 } = {}) {
-    const padL = 36, padR = 12, mid = height * 0.62, half = mid - 22;
+  function fragments(observed, predicted, matchedMz, { width = 760, height = 280 } = {}) {
+    const padL = 34, padR = 12, mid = height * 0.6, half = mid - 26;
     const all = [...observed.map((p) => p[0]), ...predicted];
-    if (!all.length) return `<p class="data muted">Nothing to draw.</p>`;
+    if (!all.length) return `<div class="empty-plot">Nothing to draw</div>`;
     const sc = xScale(all, width, padL, padR);
-    const matched = new Set(matchedMz.map((m) => m.toFixed(4)));
-    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="Observed peaks above, ${predicted.length} predicted fragments below">`;
-    s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="${RULE}"/>`;
-    s += `<text x="${padL}" y="12" class="tick">observed</text><text x="${padL}" y="${height - 22}" class="tick">predicted fragments</text>`;
-    observed.forEach(([mz, it]) => {
-      const x = sc.X(mz).toFixed(1), hit = matched.has(mz.toFixed(4));
-      s += `<line x1="${x}" x2="${x}" y1="${mid}" y2="${(mid - it * half).toFixed(1)}" stroke="${hit ? INK : MUTED}" stroke-width="1.5"><title>observed m/z ${mz.toFixed(4)}${hit ? ", explained" : ""}</title></line>`;
-    });
-    predicted.forEach((mz, k) => {
-      const x = sc.X(mz).toFixed(1);
-      s += `<line x1="${x}" x2="${x}" y1="${mid + 4}" y2="${mid + 26}" stroke="${MUTED}" stroke-width="1" class="seq" data-delay="${k * 25}"><title>predicted m/z ${mz.toFixed(4)}</title></line>`;
-    });
-    s += ticks(sc, height - 6, width);
-    return s + `</svg>`;
+    const hit = new Set(matchedMz.map((m) => m.toFixed(4)));
+    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="Observed peaks above, predicted fragments below">`;
+    s += `<text x="${padL}" y="14" class="cap">Observed</text><text x="${padL}" y="${height - 30}" class="cap">Predicted fragments</text>`;
+    s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="#d8d3cd"/>`;
+    observed.forEach(([mz, it], i) => (s += stick(sc.X(mz).toFixed(1), mid, mid - it * half, hit.has(mz.toFixed(4)) ? INK : ASH, 2, i * 25, `observed m/z ${mz.toFixed(4)}`)));
+    predicted.forEach((mz, k) => (s += stick(sc.X(mz).toFixed(1), mid + 6, mid + 34, EMBER, 1.5, 300 + k * 12, `predicted m/z ${mz.toFixed(4)}`)));
+    return s + ticks(sc, height - 6) + `</svg>`;
   }
 
-  // Tiny spectrum for grids: plain canvas, drawn from the peak list.
+  // tiny spectrum for the triage grid
   function mini(ctx, peaks, x, y, w, h, color) {
-    ctx.strokeStyle = color; ctx.lineWidth = 1;
     if (!peaks.length) return;
     let lo = Infinity, hi = -Infinity;
     for (const p of peaks) { if (p[0] < lo) lo = p[0]; if (p[0] > hi) hi = p[0]; }
     const span = Math.max(1, hi - lo);
+    ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.lineCap = "round";
     ctx.beginPath();
     for (const [mz, it] of peaks) {
-      const px = Math.round(x + 2 + ((mz - lo) / span) * (w - 4)) + 0.5;
-      ctx.moveTo(px, y + h); ctx.lineTo(px, y + h - Math.max(1, it * (h - 2)));
+      const px = Math.round(x + 6 + ((mz - lo) / span) * (w - 12)) + 0.5;
+      ctx.moveTo(px, y + h); ctx.lineTo(px, y + h - Math.max(1.5, it * (h - 4)));
     }
     ctx.stroke();
   }
 
-  // Halftone form behind a screen, built from real spectra: the outline at each angle is the
-  // summed intensity of the peaks whose m/z maps to that angle. Pale, bleeding off the right edge.
-  function halftone(spectra, { size = 900, cell = 14 } = {}) {
-    const bins = new Array(72).fill(0);
-    const all = spectra.flat();
-    if (!all.length) return "";
-    const lo = Math.min(...all.map((p) => p[0])), hi = Math.max(...all.map((p) => p[0])), span = Math.max(1, hi - lo);
-    for (const [mz, it] of all) bins[Math.min(71, Math.floor(((mz - lo) / span) * 72))] += it;
-    const sm = bins.map((_, i) => [-2, -1, 0, 1, 2].reduce((a, d) => a + bins[(i + d + 72) % 72], 0));
-    const max = Math.max(...sm, 1e-9);
-    const R = size / 2, c = size / 2;
-    let s = `<svg class="halftone" viewBox="0 0 ${size} ${size}" aria-hidden="true">`;
-    for (let gy = cell / 2; gy < size; gy += cell) for (let gx = cell / 2; gx < size; gx += cell) {
-      const dx = gx - c, dy = gy - c, r = Math.hypot(dx, dy);
-      const a = (Math.atan2(dy, dx) + Math.PI) / (2 * Math.PI);
-      const edge = R * (0.45 + 0.5 * sm[Math.min(71, Math.floor(a * 72))] / max);
-      const t = 1 - r / edge;
-      if (t <= 0) continue;
-      s += `<circle cx="${gx}" cy="${gy}" r="${(Math.min(1, t * 1.6) * cell * 0.45).toFixed(2)}"/>`;
-    }
-    return s + `</svg>`;
+  // ---- motion: one rAF loop eases every [data-to], [data-r], [data-w], [data-count] and [data-fade] into place
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const easeOut = (t) => 1 - Math.pow(1 - t, 3);
+  function animate(root) {
+    const items = [];
+    const t0 = performance.now();
+    root.querySelectorAll("[data-to]:not([data-done])").forEach((el) => items.push({ el, kind: "y2", from: +el.getAttribute("y1"), to: +el.dataset.to, d: 650 }));
+    root.querySelectorAll("[data-r]:not([data-done])").forEach((el) => items.push({ el, kind: "r", from: 0, to: +el.dataset.r, d: 380 }));
+    root.querySelectorAll("[data-w]:not([data-done])").forEach((el) => items.push({ el, kind: "w", from: 0, to: +el.dataset.w, d: 900 }));
+    root.querySelectorAll("[data-count]:not([data-done])").forEach((el) => items.push({ el, kind: "count", from: 0, to: +el.dataset.count, d: 1100, dp: +(el.dataset.dp || 0) }));
+    root.querySelectorAll("[data-fade]:not([data-done])").forEach((el) => { el.style.opacity = 0; items.push({ el, kind: "fade", from: 0, to: 1, d: 400 }); });
+    items.forEach((it) => it.el.setAttribute("data-done", ""));
+    const set = (it, v) => {
+      if (it.kind === "y2") it.el.setAttribute("y2", v.toFixed(1));
+      else if (it.kind === "r") it.el.setAttribute("r", v.toFixed(2));
+      else if (it.kind === "w") it.el.style.width = `${v}%`;
+      else if (it.kind === "fade") it.el.style.opacity = v;
+      else it.el.textContent = v.toLocaleString("en-GB", { minimumFractionDigits: it.dp, maximumFractionDigits: it.dp });
+    };
+    if (reduce) { items.forEach((it) => set(it, it.to)); return; }
+    const step = () => {
+      const now = performance.now();
+      let live = false;
+      for (const it of items) {
+        const t = (now - t0 - (+it.el.dataset.delay || 0)) / it.d;
+        if (t < 1) live = true;
+        set(it, it.from + (it.to - it.from) * easeOut(Math.max(0, Math.min(1, t))));
+      }
+      if (live) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
   }
 
-  window.Plots = { spectrum, mirror, fragments, mini, halftone, esc };
+  window.Plots = { spectrum, mirror, fragments, mini, animate, esc };
 })();

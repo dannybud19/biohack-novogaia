@@ -1,347 +1,423 @@
-// Spectra front end. Plain JS, no build step, no network beyond this machine's server.
+// Spectra front end. Plain JS, no build step, nothing leaves this machine.
 const $view = document.getElementById("view");
-const { spectrum, mirror, fragments, halftone, esc } = window.Plots;
+const { spectrum, mirror, fragments, animate, esc } = window.Plots;
 const api = async (path, body) => {
   const r = await fetch(path, body !== undefined ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
   return r.json();
 };
 const n = (x) => (x == null ? "" : Number(x).toLocaleString("en-GB"));
+const pc = (x) => (x == null ? "" : Math.round(x * 100));
 let cleanup = [];
 const onLeave = (f) => cleanup.push(f);
+const REDUCE = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+let animQueued = false;
+new MutationObserver(() => {
+  if (animQueued) return;
+  animQueued = true;
+  requestAnimationFrame(() => { animQueued = false; animate($view); });
+}).observe($view, { childList: true, subtree: true });
 
 function chrome({ example = false, here = "" } = {}) {
   document.title = example ? "Example run, invented data. Spectra" : "Spectra";
-  document.getElementById("banner").innerHTML = example
-    ? `<div class="example-banner">Example run: invented data from the organisers' example set. <span>Nothing on these screens is a real result.</span></div>` : "";
-  const links = [["", "Start"], ["run", "Run"], ["results", "Results"], ["triage", "Triage"]];
-  document.getElementById("nav").innerHTML = `<a class="name" href="#/">Spectra</a>` +
-    links.slice(1).map(([k, l]) => `<a href="#/${k}" class="${here === k ? "here" : ""}">${l}</a>`).join("");
+  document.getElementById("banner").innerHTML = example ? `<div class="example"><b>Example run.</b> Invented data from the organisers' example set, not a real result.</div>` : "";
+  document.getElementById("tabs").innerHTML = [["run", "Run"], ["results", "Results"], ["triage", "Triage"]]
+    .map(([k, l]) => `<a href="#/${k}" class="${here === k ? "on" : ""}">${l}</a>`).join("");
 }
-function background(spectra) {
-  document.getElementById("bg").innerHTML = spectra && spectra.length ? halftone(spectra) : "";
-}
+const STATE_LABEL = { hit: "Hit", unsure: "Model unsure", no_signal: "No signal" };
+const REVIEW_LABEL = { not_reviewed: "Not reviewed", confirmed: "Confirmed", rejected: "Rejected", unsure: "Unsure" };
+const SRC_DOT = { "Library 1": "d-l1", "Library 2": "d-l2", "Answer key": "d-key" };
 
 // ------------------------------------------------------------------ start
 async function viewStart() {
   const s = await api("/api/state");
   if (s.run_state === "running") { location.hash = "#/run"; return; }
-  chrome();
-  background(s.example.peaks);          // the halftone is built from the example set's peak lists
+  chrome({ here: "" });
   $view.innerHTML = `
-    <h1>Spectra</h1>
-    <p class="prose gap">Turns pictures of mass spectra into peak lists, matches each spectrum against two libraries, and names the molecule. Everything runs on this machine.</p>
-    <div class="actions gap2">
-      <button class="action" id="add">Add a folder of images</button>
-      ${s.project.exists ? `<button class="link" id="project">Run on the project data, ${n(s.project.n)} images</button>` : ""}
-      ${s.example.n ? `<button class="link" id="example">Run the example, invented data</button>` : ""}
-      ${s.last_run ? `<button class="link" id="last">Open the last run</button>` : ""}
-    </div>
-    <p class="data muted gap" id="note">${s.tesseract ? "" : `Tesseract isn't installed on this account, so real runs stop at reading images.${s.example.n ? " The example still runs." : ""}`}</p>`;
-  const note = (t) => { document.getElementById("note").textContent = t; };
+    <section class="hero"><div>
+      <canvas id="dots" aria-label="Dots forming an orb, a spectrum and a molecule. Click to switch."></canvas>
+      <div class="shapes">${[["sphere", "Extract"], ["spectrum", "Spectrum"], ["molecule", "Molecule"]].map(([k, l]) => `<button class="chip" data-shape="${k}"><span class="dot" style="background:var(--ash)"></span>${l}</button>`).join('<span class="arrow">→</span>')}</div>
+      <h1 class="display">Turn pictures of spectra<br>into molecules</h1>
+      <p class="lede" style="margin-left:auto;margin-right:auto">Read every peak, match two libraries, find the binder.</p>
+      <div class="actions">
+        <button class="btn fill lg" id="add">Add images</button>
+        ${s.project.exists ? `<button class="btn lg" id="project">Project data, ${n(s.project.n)} images</button>` : ""}
+        ${s.example.n ? `<button class="btn ghost lg" id="example">Try the example</button>` : ""}
+      </div>
+      <p class="tiny sp16" id="note">Runs on this machine${s.last_run ? `, <a href="#" id="last">open the last run</a>` : ""}${s.tesseract ? "" : `. Tesseract isn't installed, so real runs stop at reading`}</p>
+    </div></section>`;
+  const canvas = document.getElementById("dots");
+  const dots = window.Dots(canvas, { width: Math.min(960, window.innerWidth - 40), height: 380, points: 3600 });
+  const ORDER = ["sphere", "spectrum", "molecule"];
+  let idx = 0, paused = 0;
+  const show = (k) => {
+    idx = ORDER.indexOf(k); dots.shape(k);
+    document.querySelectorAll("[data-shape]").forEach((b) => b.classList.toggle("on", b.dataset.shape === k));
+  };
+  const pinned = (location.hash.match(/shape=(sphere|spectrum|molecule)/) || [])[1];
+  show(pinned || "sphere");
+  if (pinned) paused = Infinity;
+  const cycle = setInterval(() => { if (Date.now() > paused) show(ORDER[(idx + 1) % 3]); }, 4200);
+  document.querySelectorAll("[data-shape]").forEach((b) => (b.onclick = () => { paused = Date.now() + 12000; show(b.dataset.shape); }));
+  canvas.onclick = () => { paused = Date.now() + 12000; show(ORDER[(idx + 1) % 3]); };
+  onLeave(() => { clearInterval(cycle); dots.destroy(); });
+
+  const note = (t) => (document.getElementById("note").textContent = t);
   const go = async (body) => {
     const r = await api("/api/source", body);
-    if (!r.n_images) { note("No PNG or JPG images found there."); return; }
+    if (!r.n_images) return note("No PNG or JPG images found there.");
     const run = await api("/api/run", {});
-    if (run.ok === false) { note(run.error || "Couldn't start the run."); return; }
+    if (run.ok === false) return note(run.error || "Couldn't start the run.");
     location.hash = "#/run";
   };
   document.getElementById("add").onclick = () => document.getElementById("picker").click();
   document.getElementById("picker").onchange = async (e) => {
     const files = [...e.target.files].filter((f) => /\.(png|jpe?g)$/i.test(f.name));
     e.target.value = "";
-    if (!files.length) { note("That folder has no PNG or JPG images."); return; }
-    const batch = new Date().toISOString().replace(/\D/g, "").slice(0, 14);
+    if (!files.length) return note("That folder has no PNG or JPG images.");
+    const batch = new Date().toISOString().replace(/\D/g, "").slice(0, 14), btn = document.getElementById("add");
+    btn.disabled = true;
     for (let i = 0; i < files.length; i++) {
-      note(`Copying ${i + 1} of ${files.length} into outputs/uploads/`);
+      btn.textContent = `Adding ${i + 1} of ${files.length}`;
       await fetch(`/api/upload?batch=${batch}&name=${encodeURIComponent(files[i].name)}`, { method: "POST", body: files[i] });
     }
     go({ kind: "upload", batch });
   };
-  const bind = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = f; };
+  const bind = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = (e) => { e.preventDefault(); f(); }; };
   bind("project", () => go({ kind: "project" }));
   bind("example", () => go({ kind: "example" }));
   bind("last", async () => { await api("/api/source", { kind: "last" }); location.hash = "#/results"; });
 }
 
-// ------------------------------------------------------------------ run: live view of the real work
-const STAGE_LINE = {
-  read: "Finding the axes, calibrating the ticks, measuring each bar and reading the printed header.",
-  lib1: "Comparing each spectrum with measured spectra of known molecules.",
-  lib2: "For molecules with no measured spectrum: keeping candidates whose exact mass fits, then predicting how each breaks apart.",
-};
+// ------------------------------------------------------------------ run
+const STAGE_TITLE = { read: "Reading images", lib1: "Matching Library 1", lib2: "Matching Library 2" };
+const STAGE_SUB = { read: "Axes, ticks, every bar, the printed header", lib1: "Against measured spectra of known molecules", lib2: "Exact mass, then predicted fragments" };
 async function viewRun() {
-  $view.innerHTML = `<div class="stages" id="stages"></div><div class="progress gap"><span id="bar" style="width:0"></span></div>
-    <p class="data muted gap" id="count"></p><div class="section" id="stage"></div>
-    <p class="gap2"><button class="link" id="logbtn">Show the log</button></p><div class="log" id="log" hidden></div>`;
-  let timer = 0, shown = "", logOpen = false;
-  onLeave(() => clearTimeout(timer));
-  document.getElementById("logbtn").onclick = () => {
-    logOpen = !logOpen;
-    document.getElementById("log").hidden = !logOpen;
-    document.getElementById("logbtn").textContent = logOpen ? "Hide the log" : "Show the log";
-  };
   const want = (location.hash.match(/stage=(read|lib1|lib2)/) || [])[1];
   const wantId = decodeURIComponent((location.hash.match(/[?&]id=([^&]+)/) || [])[1] || "");
+  $view.innerHTML = `<div class="stepper sp8" id="stepper"></div><div class="progress" id="prog"><span style="width:0"></span></div><div id="stage" class="sp40"></div>
+    <div class="sp40"><details id="logbox"><summary>Process log</summary><div class="log sp16" id="log"></div></details></div>`;
+  let timer = 0, shown = "";
+  onLeave(() => clearTimeout(timer));
   const tick = async () => {
     const r = await api("/api/run");
     chrome({ example: r.example, here: "run" });
     if (r.state === "idle" && !r.run_dir) {
-      $view.innerHTML = `<h1>Run</h1><p class="prose gap">Nothing has run yet. <a href="#/">Start a run</a>.</p>`;
+      $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">Nothing has run yet</h2><p class="sp24"><a class="btn fill" href="#/">Start a run</a></p></div>`;
       return;
     }
     const cur = Math.max(0, r.stage), st = r.stages[cur] || {};
-    document.getElementById("stages").innerHTML = r.stages.map((s, i) => {
-      const state = s.status === "running" ? "running" : s.status === "waiting" ? "waiting" : s.status;
-      const count = s.total ? `, ${n(s.done)} of ${n(s.total)} ${s.unit}` : "";
-      const open = s.status === "done" || (s.status === "skipped" && s.key === "read") || (i < cur && s.status !== "waiting");
-      const name = open || (s.status === "failed") ? `<a href="#/run?stage=${s.key}">${s.name}</a>` : s.name;
-      return `<span class="n">${i + 1}</span><span class="${(want || (r.state === "running" ? STAGES_KEYS[cur] : "")) === s.key ? "on" : s.status === "waiting" ? "off" : ""}">${name}</span><span class="${s.status === "waiting" ? "off" : ""}">${state}${s.status === "running" ? count : ""}${s.detail ? `. ${esc(s.detail)}` : ""}</span>`;
-    }).join("") + `<span class="n">4</span><span class="${r.state === "done" ? (want ? "" : "on") : "off"}">${r.state === "done" ? `<a href="#/results">Results</a>` : "Results"}</span><span class="${r.state === "done" ? "" : "off"}">${r.state === "done" ? `<a href="#/results">ready</a>` : r.state === "failed" ? "not reached" : "waiting"}</span>`;
-    const frac = st.total ? Math.min(1, st.done / st.total) : 0;
-    document.getElementById("bar").style.width = `${(r.state === "done" ? 1 : frac) * 100}%`;
-    document.getElementById("count").textContent = r.state === "failed" ? r.error : `${n(r.stats.spectra)} spectra read so far, ${n(r.stats.lib1)} named by Library 1, ${n(r.stats.lib2)} by Library 2.`;
+    const key = want || (r.state === "done" ? "read" : st.key || "read");
+    document.getElementById("stepper").innerHTML = r.stages.map((s, i) => {
+      const done = s.status === "done" || s.status === "skipped";
+      const active = key === s.key && (want || r.state === "running");
+      const cls = `step ${done ? "done" : ""} ${active ? "on " + s.key : ""} ${s.status === "failed" ? "failed" : ""}`;
+      const label = `<i></i>${STAGE_TITLE[s.key]}${s.status === "running" && s.total ? ` <span class="mono">${n(s.done)}/${n(s.total)}</span>` : ""}`;
+      return done || s.status === "failed" ? `<a class="${cls}" href="#/run?stage=${s.key}">${label}</a>` : `<span class="${cls}">${label}</span>`;
+    }).join("") + (r.state === "done" ? `<a class="step on" href="#/results"><i></i>Results</a>` : `<span class="step"><i></i>Results</span>`);
+    const frac = r.state === "done" ? 1 : st.total ? Math.min(1, st.done / st.total) : 0;
+    document.getElementById("prog").firstElementChild.style.width = `${frac * 100}%`;
     const log = document.getElementById("log");
     log.textContent = r.log.join("\n") || "No output yet.";
     log.scrollTop = log.scrollHeight;
-    // the stage visual: the newest real thing this stage produced
-    const key = want || (r.state === "done" ? "read" : st.key || "read");
-    const v = await api(`/api/stage/${key}${wantId ? `?id=${encodeURIComponent(wantId)}` : ""}`);
-    const sig = key + ":" + (v.id || v.reason);
-    if (sig !== shown) { shown = sig; document.getElementById("stage").innerHTML = stageNav(key, v, !!want) + stageView(key, v, STAGE_LINE[key]); }
+    const skipped = (r.stages.find((s) => s.key === key) || {}).status === "skipped";
+    const v = skipped ? { reason: (r.stages.find((s) => s.key === key) || {}).detail } : await api(`/api/stage/${key}${wantId ? `?id=${encodeURIComponent(wantId)}` : ""}`);
+    const sig = key + ":" + (v.id || v.reason) + ":" + r.state;
+    if (sig !== shown) { shown = sig; document.getElementById("stage").innerHTML = stageView(key, v, r); }
+    if (r.state === "failed" && !document.getElementById("failnote")) {
+      document.getElementById("stage").insertAdjacentHTML("afterbegin", `<div class="warn sp8" id="failnote" style="max-width:720px;margin:0 auto 24px"><span class="dot" style="background:var(--critical);margin-top:6px"></span><span>${esc(r.error)}</span></div>`);
+    }
     if (r.state === "running") timer = setTimeout(tick, 900);
+    else if (r.state === "done" && !want && shown && !sessionStorage.getItem("sawResults:" + r.run_dir)) {
+      sessionStorage.setItem("sawResults:" + r.run_dir, "1");
+      timer = setTimeout(() => { if (location.hash.startsWith("#/run")) location.hash = "#/results"; }, 2400);
+    }
   };
   tick();
 }
 
-const STAGES_KEYS = ["read", "lib1", "lib2"];
-// previous and next through everything a stage produced
-function stageNav(key, v, browsing) {
+function stageNav(key, v) {
   if (!v.ids || !v.ids.length || !v.id) return "";
   const i = v.ids.indexOf(v.id);
-  const link = (j, label) => (j >= 0 && j < v.ids.length ? `<a href="#/run?stage=${key}&id=${encodeURIComponent(v.ids[j])}">${label}</a>` : `<span class="muted">${label}</span>`);
-  return `<p class="data gap">${browsing ? "" : "Newest shown. "}Spectrum ${n(i + 1)} of ${n(v.ids.length)} from this stage. ${link(i - 1, "Previous")}, ${link(i + 1, "next")}${v.id ? `, <a href="#/spectrum/${encodeURIComponent(v.id)}">open ${esc(v.id)}</a>` : ""}.</p>`;
-}
-function stageView(key, v, line) {
-  const head = `<p class="prose muted">${line}</p>`;
-  if (!v.id) return `${head}<p class="gap">${esc(v.reason || "Nothing to show yet.")}</p>`;
-  if (key === "read") {
-    const hdr = Object.entries(v.header).map(([k, val]) => `${k} ${esc(val)}`).join(", ");
-    return `${head}<h2 class="gap2">${esc(v.id)}</h2>
-      <p class="data muted gap">${esc(v.image)}${v.n_panels > 1 ? `, panel ${"abcdefgh"[v.panel]} of ${v.n_panels}` : ""}, ${v.peaks.length} peaks found</p>
-      <div class="gap">${spectrum(v.peaks, { reveal: true })}</div>
-      <p class="data gap">${hdr ? `Header read: ${esc(hdr)}` : "No header fields read."}</p>
-      ${v.notes ? `<p class="data muted">Reader note: ${esc(v.notes)}</p>` : ""}`;
-  }
-  if (key === "lib1") {
-    const pairs = v.pairs || [];
-    return `${head}<h2 class="gap2">${esc(v.id)}</h2>
-      ${v.library ? `<div class="gap">${mirror(v.query, v.library, pairs, { topLabel: `${v.id}, read from the image`, bottomLabel: `library spectrum, ${v.library.name || v.inchikey14}` })}</div>` : `<div class="gap">${spectrum(v.query)}</div><p class="data gap">${esc(v.reason)}</p>`}
-      <p class="gap">Cosine similarity <span class="counter" data-to="${v.score ?? ""}">${v.score == null ? "not reported" : "0.00"}</span>, ${n(v.n_matched)} query peaks matched within ${0.07} m/z.</p>
-      <p class="data muted">Matched molecule ${esc(v.smiles)}</p>`;
-  }
-  const ladder = (v.ladder || []).map((s, i) => `<div class="row"><span class="seq" data-delay="${i * 450}">${s.ppm == null ? "All candidates" : `Within ${n(s.ppm)} ppm`}</span><span class="counter seq" data-delay="${i * 450}">${n(s.n)}</span><span class="seq" data-delay="${i * 450}"><span class="bar" style="display:block;width:${Math.max(0.3, (100 * s.n) / Math.max(1, v.ladder[0].n))}%"></span></span></div>`).join("");
-  const top = (v.ranked || [])[0];
-  return `${head}<h2 class="gap2">${esc(v.id)}</h2>
-    <p class="data muted gap">Observed precursor m/z ${v.observed_mz ?? "not read"}${v.status && v.status !== "applied" ? `. Mass screen ${esc(v.status)}: ${esc(v.status_reason)}` : ""}</p>
-    <div class="ladder gap2">${ladder}</div>
-    ${top ? `<h3 class="section">Best candidate ${esc(top.candidate_id)}, ${esc(top.formula)}, as ${esc(top.adduct)}</h3>
-      <div class="gap seq" data-delay="${v.ladder.length * 450}">${fragments(v.observed, top.predicted, top.matched_mz)}</div>
-      <p class="gap">${top.matched} observed ${top.matched === 1 ? "peak" : "peaks"} explained by predicted fragments, ${Math.round(top.explained * 100)} per cent of observed intensity.</p>`
-      : `<p class="section">No candidate survives the 10 ppm window.</p>`}`;
+  const go = (j, l) => (j >= 0 && j < v.ids.length ? `<a class="btn sm" href="#/run?stage=${key}&id=${encodeURIComponent(v.ids[j])}">${l}</a>` : `<span class="btn sm" disabled>${l}</span>`);
+  return `<div class="row">${go(i - 1, "←")}<span class="mono" style="color:var(--smoke)">${n(i + 1)} / ${n(v.ids.length)}</span>${go(i + 1, "→")}<a class="btn sm ghost" href="#/spectrum/${encodeURIComponent(v.id)}">Open ${esc(v.id)}</a></div>`;
 }
 
-// count a labelled score up to its real value once it is on screen
-function runCounters() {
-  document.querySelectorAll(".counter[data-to]").forEach((el) => {
-    const to = parseFloat(el.dataset.to);
-    if (isNaN(to)) return;
-    const t0 = performance.now();
-    const step = (t) => {
-      const f = Math.min(1, (t - t0) / 1400);
-      el.textContent = (to * f).toFixed(2);
-      if (f < 1) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-    delete el.dataset.to;
-  });
+function stageView(key, v, r) {
+  const head = `<div class="row between"><div><h2 class="heading">${STAGE_TITLE[key]}</h2><p class="small sp8">${STAGE_SUB[key]}</p></div>${stageNav(key, v)}</div>`;
+  if (!v.id) return `${head}<div class="card sp24" style="text-align:center;padding:56px"><p class="lede" style="margin:0 auto">${esc(v.reason || "Nothing to show yet.")}</p></div>`;
+  const s = r.stats;
+  if (key === "read") {
+    const hdr = Object.entries(v.header);
+    return `${head}<div class="detail sp24">
+      <div class="card white"><div class="row between"><span class="title mono">${esc(v.id)}</span><span class="small">${esc(v.image)}${v.n_panels > 1 ? `, panel ${"abcdefgh"[v.panel]}` : ""}</span></div>
+        <div class="sp16">${spectrum(v.peaks)}</div></div>
+      <div style="display:grid;gap:16px">
+        <div class="card stat"><div class="k">Peaks in this spectrum</div><div class="v" data-count="${v.peaks.length}">0</div></div>
+        <div class="card stat"><div class="k">Spectra read so far</div><div class="v" data-count="${s.spectra}">0</div><div class="s">${n(s.images)} images, ${n(s.stacked)} stacked</div></div>
+        <div class="card"><div class="k small">Header read</div><div class="facts sp16">${hdr.length ? hdr.map(([k, val]) => `<span class="k">${k}</span><span class="mono">${esc(val)}</span>`).join("") : `<span class="k">none printed</span><span></span>`}</div></div>
+      </div></div>`;
+  }
+  if (key === "lib1") {
+    return `${head}<div class="detail sp24">
+      <div class="card white">${v.library ? mirror(v.query, v.library, v.pairs || [], { topLabel: `${v.id}, read from the image`, bottomLabel: `Library spectrum, ${v.library.name || v.inchikey14}` }) : spectrum(v.query)}
+        <div class="legend sp16"><span><i style="background:var(--ink)"></i>Read from the image</span><span><i style="background:var(--violet)"></i>Measured library spectrum</span><span><span class="dot d-l1"></span>Matched peak</span></div>
+        ${v.library ? "" : `<p class="small sp16">${esc(v.reason)}</p>`}</div>
+      <div style="display:grid;gap:16px">
+        <div class="card stat"><div class="k"><span class="dot d-l1"></span>Cosine similarity</div><div class="v" ${v.score == null ? "" : `data-count="${v.score}" data-dp="2"`}>${v.score == null ? "n/a" : "0.00"}</div><div class="s">1.00 is identical</div></div>
+        <div class="card stat"><div class="k">Peaks matched</div><div class="v"><span data-count="${(v.pairs || []).length}">0</span> <small>of ${v.query.length}</small></div><div class="s">within 0.07 m/z</div></div>
+        <div class="card stat"><div class="k">Named by Library 1 so far</div><div class="v" data-count="${s.lib1}">0</div></div>
+      </div></div>`;
+  }
+  const L = v.ladder || [], top = (v.ranked || [])[0], all = L.length ? L[0].n : 0;
+  return `${head}<div class="detail sp24">
+    <div style="display:grid;gap:16px">
+      <div class="card white"><div class="title">Candidates that fit the precursor mass${v.observed_mz ? `, m/z <span class="mono">${v.observed_mz}</span>` : ""}</div>
+        <div class="ladder sp24">${L.map((x, i) => `<span class="lb">${x.ppm == null ? "All candidates" : `within ${n(x.ppm)} ppm`}</span><div class="track"><div class="fill" data-w="${all ? Math.max(1.5, (100 * x.n) / all) : 0}" data-delay="${i * 260}" style="${x.ppm == null ? "background:var(--ash)" : ""}"></div></div><span class="n" data-count="${x.n}" data-delay="${i * 260}">0</span>`).join("")}</div></div>
+      ${top ? `<div class="card white"><div class="row between"><span class="title">Best candidate <span class="mono">${esc(top.candidate_id)}</span>, ${esc(top.formula)}</span><span class="small">as ${esc(top.adduct)}</span></div>
+        <div class="sp16">${fragments(v.observed, top.predicted, top.matched_mz)}</div>
+        <div class="legend sp8"><span><i style="background:var(--ink)"></i>Explained peak</span><span><i style="background:var(--ash)"></i>Unexplained</span><span><i style="background:var(--ember)"></i>Predicted fragment</span></div></div>` : ""}
+    </div>
+    <div style="display:grid;gap:16px">
+      <div class="card stat"><div class="k"><span class="dot d-l2"></span>Survive at 10 ppm</div><div class="v"><span data-count="${L.length ? L[L.length - 1].n : 0}">0</span> <small>of ${n(all)}</small></div></div>
+      ${top ? `<div class="card stat"><div class="k">Intensity explained</div><div class="v"><span data-count="${pc(top.explained)}">0</span><small>%</small></div><div class="s">${top.matched} observed ${top.matched === 1 ? "peak" : "peaks"} explained by predicted fragments</div></div>` : `<div class="card"><p class="small">No candidate survives 10 ppm.</p></div>`}
+      <div class="card stat"><div class="k">Named by Library 2 so far</div><div class="v" data-count="${s.lib2}">0</div></div>
+    </div></div>`;
 }
-// reveal [data-delay] marks in order; with reduced motion everything shows at once
-const REDUCE = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-function sequence() {
-  document.querySelectorAll(".seq:not(.queued)").forEach((el) => {
-    el.classList.add("queued");
-    setTimeout(() => el.classList.add("in"), REDUCE ? 0 : +el.dataset.delay || 0);
-  });
-}
-new MutationObserver(() => { runCounters(); sequence(); }).observe(document.getElementById("view"), { childList: true, subtree: true });
 
 // ------------------------------------------------------------------ results
 async function viewResults() {
   const r = await api("/api/results");
   chrome({ example: r.example, here: "results" });
-  if (!r.run_dir) { $view.innerHTML = `<h1>Results</h1><p class="prose gap">No run yet. <a href="#/">Start a run</a>.</p>`; return; }
-  const s = r.stats;
+  if (!r.run_dir) { $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">No run yet</h2><p class="sp24"><a class="btn fill" href="#/">Start a run</a></p></div>`; return; }
+  const s = r.stats, a = r.accuracy, e = a && a.extraction;
+  const named = r.molecules.length, l1 = r.molecules.filter((m) => m.candidates[0].source === "Library 1").length, l2 = named - l1;
+  const withGuess = r.binding.targets.filter((t) => t.picks.length).length;
   $view.innerHTML = `
-    <h1>Results</h1>
-    <p class="prose gap">${n(s.spectra)} spectra read from ${n(s.images)} images, ${n(s.with_peaks)} with peaks. ${r.example ? `${n(r.molecules.length)} molecules from the answer key.` : `${n(s.lib1)} named by Library 1, ${n(s.lib2)} by Library 2.`}</p>
-    ${accuracyLine(r.accuracy)}
-    <p class="gap"><a href="#/triage">Review all ${n(s.spectra)} spectra</a></p>
-    <section class="section"><h2>Binders</h2>
-      ${r.binding.has_rows ? `<table class="gap"><thead><tr><th>Protein</th><th>Rank 1</th><th>Rank 2</th><th>Rank 3</th></tr></thead><tbody>
-        ${r.binding.targets.map((t) => `<tr><td>${esc(t.id.replace("target_", "Protein "))}</td>${[0, 1, 2].map((k) => `<td>${t.picks[k] ? `<button class="link" data-ev="${esc(t.id)}|${esc(t.picks[k].spectrum_id)}">${esc(t.picks[k].spectrum_id)}${molOf(r, t.picks[k].spectrum_id)}</button>` : `<span class="muted">none</span>`}</td>`).join("")}</tr>`).join("")}
-      </tbody></table><p class="data muted gap">Choose a spectrum to see why it was picked.</p><div id="evidence"></div>` : `<p class="gap">No docking yet, so no binder guesses.</p>`}
-    </section>
-    <section class="section"><h2>Molecules</h2>
-      ${r.molecules.length ? `<table class="data gap"><thead><tr><th>Spectrum</th><th>Formula</th><th>SMILES</th><th>Source</th></tr></thead><tbody>
-        ${r.molecules.map((m) => { const c = m.candidates[0]; return `<tr><td><a href="#/spectrum/${encodeURIComponent(m.id)}">${esc(m.id)}</a></td><td>${esc(c.formula)}</td><td>${esc(c.smiles)}</td><td>${esc(c.source)}</td></tr>`; }).join("")}
-      </tbody></table>` : `<p class="gap">No library results yet.</p>`}
-    </section>
-    <section class="section"><h2>Submission files</h2>
-      <table class="data gap"><tbody>${r.checks.map((c) => `<tr><td>${c.ok ? "ok" : "not ready"}</td><td>${esc(c.name)}</td><td class="muted">${esc(c.detail)}</td></tr>`).join("")}</tbody></table>
-      <p class="data muted gap">This run is in ${esc(r.run_dir)}/. The submission is always rebuilt by the pipeline, never edited here.</p>
-    </section>`;
-  const deep = decodeURIComponent((location.hash.match(/evidence=([^&]+)/) || [])[1] || "");
-  if (deep.includes("|") && r.binding.has_rows) showEvidence(...deep.split("|"));
-}
-
-const molOf = (r, sid) => { const m = r.molecules.find((x) => x.id === sid); return m && m.candidates[0].formula ? `, ${esc(m.candidates[0].formula)}` : ""; };
-
-// why this molecule: the evidence for one binder, opened in place
-async function showEvidence(target, sid) {
-  const box = document.getElementById("evidence");
-  box.innerHTML = `<p class="gap2 muted">Gathering the evidence for ${esc(sid)}</p>`;
-  const e = await api(`/api/evidence?target=${encodeURIComponent(target)}&id=${encodeURIComponent(sid)}`);
-  if (e.error) { box.innerHTML = `<p class="gap2">${esc(e.error)}</p>`; return; }
-  const m = e.molecule;
-  const weak = m && m.source === "Library 2";
-  let match = "";
-  if (e.lib1 && e.lib1.library) match = `${mirror(e.lib1.query, e.lib1.library, e.lib1.pairs, { height: 280, topLabel: `${sid}, read from the image`, bottomLabel: `measured library spectrum, ${e.lib1.library.name || m.inchikey14}` })}
-      <p class="gap">Library 1: cosine similarity ${e.lib1.score == null ? "not reported" : e.lib1.score.toFixed(2)}, ${e.lib1.pairs.length} of ${e.lib1.query.length} peaks matched within 0.07 m/z.</p>`;
-  else if (e.lib2 && e.lib2.ranked && e.lib2.ranked.length) {
-    const top = e.lib2.ranked[0];
-    match = `${fragments(e.lib2.observed, top.predicted, top.matched_mz, { height: 240 })}
-      <p class="gap">Library 2: ${n(e.lib2.ladder[e.lib2.ladder.length - 1].n)} of ${n(e.lib2.ladder[0].n)} candidates fit the precursor mass within 10 ppm. Predicted fragments of ${esc(top.candidate_id)} explain ${top.matched} observed ${top.matched === 1 ? "peak" : "peaks"}, ${Math.round(top.explained * 100)} per cent of the observed intensity.</p>`;
-  } else if (e.lib1 || e.lib2) match = `<p class="gap">${esc((e.lib1 || e.lib2).reason || "The match can't be drawn.")}</p>`;
-  box.innerHTML = `<div class="section" style="border-top:1px solid var(--ink);padding-top:24px">
-    <h2>Why ${esc(sid)} for ${esc(target.replace("target_", "protein "))}</h2>
-    ${weak ? `<p class="gap"><strong>Weaker evidence.</strong> This molecule was named by Library 2, from predicted fragments. No measured spectrum of it was compared, so treat it as a candidate, not an identification.</p>` : ""}
-    <div class="two gap2">
-      <div>${match || `<p>No library match to show.</p>`}</div>
-      <div>
-        ${m ? `<img alt="Structure of ${esc(m.formula)}" src="/api/structure.svg?smiles=${encodeURIComponent(m.smiles)}" width="360" height="260">
-          <table class="data gap"><tbody>
-            <tr><td>Formula</td><td>${esc(m.formula)}</td></tr>
-            <tr><td>SMILES</td><td style="word-break:break-all">${esc(m.smiles)}</td></tr>
-            <tr><td>Named by</td><td>${esc(m.source)}${m.source === "Library 1" ? ", a measured spectrum" : m.source === "Library 2" ? ", predicted fragments" : ""}</td></tr>
-            <tr><td>Spectrum</td><td><a href="#/spectrum/${encodeURIComponent(sid)}">${esc(sid)}</a>${e.image ? `, from ${esc(e.image)}` : ""}, ${e.n_peaks} peaks</td></tr>
-            <tr><td>Docking score</td><td>${e.docking ? `${e.docking.score} from ${esc(e.docking.source)}` : `<span class="muted">no docking yet</span>`}</td></tr>
-          </tbody></table>` : `<p>No molecule named for this spectrum.</p>`}
-      </div>
+    <p class="small sp16">Results</p>
+    <h1 class="display sp8">${n(s.spectra)} spectra read,<br>${n(named)} molecules named</h1>
+    <div class="grid4 sp40">
+      <div class="card stat"><div class="k">Spectra read</div><div class="v" data-count="${s.spectra}">0</div><div class="s">${n(s.images)} images, ${n(s.stacked)} stacked</div></div>
+      <div class="card stat"><div class="k">Molecules named</div><div class="v" data-count="${named}">0</div>
+        ${r.example ? `<div class="s">from the example's answer key</div>` : `<div class="bar"><span style="flex:${l1 || 0.0001};background:var(--violet)"></span><span style="flex:${l2 || 0.0001};background:var(--ember)"></span></div><div class="legend sp8"><span><span class="dot d-l1"></span>Library 1 ${l1}</span><span><span class="dot d-l2"></span>Library 2 ${l2}</span></div>`}</div>
+      <div class="card stat"><div class="k">Proteins with a binder</div><div class="v"><span data-count="${withGuess}">0</span> <small>of 5</small></div><div class="s">${r.binding.has_rows ? "ranked picks from docking" : "no docking yet"}</div></div>
+      <div class="card stat"><div class="k">Peak recall</div><div class="v">${e ? `<span data-count="${pc(e.recall)}">0</span><small>%</small>` : `<small>not measured</small>`}</div>
+        <div class="s">${e ? `precision ${pc(e.precision)}%, median m/z error ${e.mz_med}, on ${n(e.n_charts)} test charts` : ""}</div></div>
     </div>
-    <h3 class="section">What we don't know</h3>
-    <ul class="data gap" style="max-width:560px;padding-left:18px">${e.unknown.map((u) => `<li style="margin-bottom:8px">${esc(u)}</li>`).join("")}</ul>
-  </div>`;
-  box.scrollIntoView({ block: "start", behavior: REDUCE ? "auto" : "smooth" });
-}
-document.addEventListener("click", (e) => {
-  const b = e.target.closest("[data-ev]");
-  if (b) { const [t, sid] = b.dataset.ev.split("|"); showEvidence(t, sid); }
-});
+    ${e ? `<details class="sp16" id="acc"><summary>Accuracy by image style${a.extractor_now && !a.extractor_now.startsWith(e.commit) ? ` (measured on extractor ${esc(e.commit)}, now ${esc(a.extractor_now)})` : ""}${a.top1 ? "" : ", molecule top-1 not measured yet"}</summary>
+      <div class="card sp16">${styleBars(a.styles)}</div></details>` : ""}
 
-// how much to trust a result: measured numbers only, with where they came from
-const pc = (x) => (x == null ? "not measured" : `${(x * 100).toFixed(1)} per cent`);
-function accuracyLine(a) {
-  if (!a || !a.extraction) return `<p class="data muted gap">No accuracy measurements found. The extractor's test report records them in docs/extractor/TEST_REPORT.md.</p>`;
-  const e = a.extraction, stale = a.extractor_now && e.commit && !a.extractor_now.startsWith(e.commit);
-  return `<p class="data gap">Reading accuracy, measured on ${n(e.n_charts)} charts with known answers in ${e.n_styles} styles: recall ${pc(e.recall)}, precision ${pc(e.precision)}, median m/z error ${e.mz_med ?? "not measured"}. ${e.below_line} styles fall below the 95 per cent line. Molecule top-1 ${a.top1 ? `${pc(a.top1.value)} on ${esc(a.top1.label || "the test set")}` : "not measured yet"}.</p>
-    <p class="data muted">Measured on extractor ${esc(e.commit)}, ${esc(e.date)}${stale ? `. The extractor has changed since (now ${esc(a.extractor_now)}), so these numbers may be out of date` : ""}. <button class="link" id="bystyle">Accuracy by image style</button></p>
-    <div id="styles" hidden class="gap">
-      <table class="data"><thead><tr><th>Style, hardest first</th><th>recall</th><th>precision</th><th>median m/z error</th><th>95th percentile m/z error</th></tr></thead><tbody>
-      ${a.styles.map((x) => `<tr><td>${esc(x.style)}</td><td>${pc(x.recall)}</td><td>${pc(x.precision)}</td><td>${x.mz_med ?? "none found"}</td><td>${x.mz_p95 ?? "none found"}</td></tr>`).join("")}
-      </tbody></table>
-      <p class="data muted gap">Charts drawn from made-up spectra so every true value is known. Source: ${a.sources.map(esc).join(", ")}.</p>
-    </div>`;
-}
-document.addEventListener("click", (e) => {
-  if (e.target.id === "bystyle") { const t = document.getElementById("styles"); t.hidden = !t.hidden; e.target.textContent = t.hidden ? "Accuracy by image style" : "Hide accuracy by image style"; }
-});
+    <div class="row between sp64"><h2 class="heading">Binders</h2><span class="small">Drag a protein to turn it</span></div>
+    <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
+      <button class="pcard" data-t="${t.id}"><canvas id="pc${i}"></canvas><div class="pn">Protein ${t.id.replace("target_", "")}</div>
+        ${t.picks.length ? t.picks.map((p) => { const m = r.molecules.find((x) => x.id === p.spectrum_id); const c = m && m.candidates[0];
+          return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b><span class="f">${c ? esc(c.formula) : ""}</span></div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
+      </button>`).join("")}</div>
+    <div id="viewer" class="sp16"></div>
 
-function reviewControls(state) {
-  return `<span>Your call: <strong>${REVIEW_LABEL[state] || REVIEW_LABEL.not_reviewed}</strong></span>
-    <button class="action" data-review="confirmed">Confirm</button>
-    <button class="link" data-review="rejected">Reject</button>
-    ${state !== "not_reviewed" ? `<button class="link" data-review="not_reviewed">Clear</button>` : ""}`;
+    <div class="row between sp64"><h2 class="heading">Molecules</h2><a class="btn sm" href="#/triage">Review all ${n(s.spectra)}</a></div>
+    ${named ? `<div class="card white sp24" style="padding:12px 24px"><table><tbody>${r.molecules.map((m) => { const c = m.candidates[0]; return `<tr>
+        <td style="width:110px"><a class="mono" href="#/spectrum/${encodeURIComponent(m.id)}">${esc(m.id)}</a></td>
+        <td style="width:150px" class="mono">${esc(c.formula)}</td>
+        <td><span class="src"><span class="dot ${SRC_DOT[c.source]}"></span>${esc(c.source)}</span></td>
+        <td class="small" style="text-align:right">${c.source === "Library 1" && c.score != null ? `cosine ${c.score.toFixed(2)}` : c.source === "Library 2" ? "predicted fragments" : ""}</td></tr>`; }).join("")}</tbody></table></div>`
+      : `<div class="card sp24" style="text-align:center;padding:48px"><p class="small">No library results yet</p></div>`}
+
+    <div class="row between sp64"><h2 class="heading">Submission</h2></div>
+    <div class="grid3 sp24">${r.checks.map((c) => `<div class="card"><div class="row"><span class="dot" style="background:var(--${c.ok ? "good" : "neutral"})"></span><span class="mono">${esc(c.name)}</span></div><div class="small sp8">${esc(c.detail)}</div></div>`).join("")}</div>
+    <p class="tiny sp16">Rebuilt by the pipeline, never edited here. This run is in ${esc(r.run_dir)}/</p>`;
+
+  // 3D protein thumbnails
+  const views = [];
+  r.binding.targets.forEach(async (t, i) => {
+    const d = await api(`/api/protein/${t.id}`);
+    const cv = document.getElementById(`pc${i}`);
+    if (!cv) return;
+    if (d.error) { cv.replaceWith(Object.assign(document.createElement("div"), { className: "empty-plot", textContent: "No structure file" })); return; }
+    const v = window.Viz3D(cv, { width: 240, height: 200, stride: 3, spin: 0.3 });
+    v.protein(d);
+    views.push(v);
+  });
+  onLeave(() => views.forEach((v) => v.destroy()));
+  $view.querySelectorAll(".pcard").forEach((b) => (b.onclick = (ev) => { if (ev.target.tagName !== "CANVAS") openProtein(r, b.dataset.t); }));
+  const deep = decodeURIComponent((location.hash.match(/protein=([^&]+)/) || [])[1] || "");
+  openProtein(r, deep || (r.binding.targets.find((t) => t.picks.length) || r.binding.targets[0]).id, decodeURIComponent((location.hash.match(/[?&]id=([^&]+)/) || [])[1] || ""));
 }
-function bindReview(id) {
-  const box = document.getElementById("review");
-  box.onclick = async (e) => {
-    const b = e.target.closest("[data-review]");
-    if (!b) return;
-    await api("/api/review", { id, status: b.dataset.review });
-    box.innerHTML = reviewControls(b.dataset.review);
+
+function styleBars(styles) {
+  return `<div style="display:grid;grid-template-columns:200px 1fr 60px;gap:8px 16px;align-items:center">${styles.map((x) => `
+    <span class="small mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.style)}</span>
+    <div class="track" style="height:8px;border-radius:9999px;background:var(--stone);overflow:hidden"><div data-w="${pc(x.recall) || 0.5}" style="height:100%;width:0;border-radius:9999px;background:${x.recall >= 0.95 ? "var(--ink)" : "var(--critical)"}"></div></div>
+    <span class="mono" style="text-align:right">${x.recall == null ? "" : pc(x.recall) + "%"}</span>`).join("")}</div>
+    <p class="tiny sp16">Peak recall per style, hardest first, on charts drawn from made-up spectra so every answer is known. From docs/extractor/TEST_REPORT.md.</p>`;
+}
+
+// the big viewer: one protein, its pocket, and the evidence for one pick
+let viewerViews = [];
+async function openProtein(r, target, pickId) {
+  viewerViews.forEach((v) => v.destroy()); viewerViews = [];
+  document.querySelectorAll(".pcard").forEach((b) => b.classList.toggle("on", b.dataset.t === target));
+  const t = r.binding.targets.find((x) => x.id === target);
+  const sid = pickId || (t.picks[0] && t.picks[0].spectrum_id);
+  const box = document.getElementById("viewer");
+  box.innerHTML = `<div class="card white" style="padding:0;overflow:hidden"><div class="grid2" style="gap:0">
+      <div style="background:var(--taupe);padding:20px"><div class="row between"><span class="title">Protein ${target.replace("target_", "")}</span><span class="small" id="pmeta"></span></div>
+        <canvas id="big3d"></canvas>
+        <div class="legend"><span><span class="dot" style="background:var(--graphite)"></span>Protein atoms</span><span><span class="dot d-l1"></span>Binding pocket</span><span id="poseleg"></span></div></div>
+      <div style="padding:24px" id="ev">${t.picks.length ? `<div class="row">${t.picks.map((p) => `<button class="chip ${p.spectrum_id === sid ? "on" : ""}" data-pick="${esc(p.spectrum_id)}">#${esc(p.rank)} ${esc(p.spectrum_id)}</button>`).join("")}</div><div id="evbody" class="sp24"></div>`
+        : `<div class="empty-plot">No binder guess for this protein yet</div>`}</div>
+    </div></div>`;
+  const d = await api(`/api/protein/${target}`);
+  const cv = document.getElementById("big3d");
+  if (d.error) cv.replaceWith(Object.assign(document.createElement("div"), { className: "empty-plot", textContent: d.error }));
+  else {
+    const v = window.Viz3D(cv, { width: 600, height: 460, stride: 1, spin: 0.22 });
+    v.protein(d); viewerViews.push(v);
+    document.getElementById("pmeta").textContent = `${n(d.n_atoms)} atoms, ${n(d.n_residues)} residues`;
+    document.getElementById("poseleg").innerHTML = d.pose ? `<span class="dot d-l2"></span>Docked binder` : `<span class="tiny">No docked pose yet</span>`;
+  }
+  box.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => openProtein(r, target, b.dataset.pick)));
+  if (sid) showEvidence(target, sid);
+}
+
+async function showEvidence(target, sid) {
+  const body = document.getElementById("evbody");
+  if (!body) return;
+  body.innerHTML = `<p class="small">Loading</p>`;
+  const e = await api(`/api/evidence?target=${encodeURIComponent(target)}&id=${encodeURIComponent(sid)}`);
+  if (e.error) { body.innerHTML = `<p class="small">${esc(e.error)}</p>`; return; }
+  const m = e.molecule;
+  let chart = "", fact = "";
+  if (e.lib1 && e.lib1.library) {
+    chart = mirror(e.lib1.query, e.lib1.library, e.lib1.pairs, { height: 220, topLabel: "Read from the image", bottomLabel: "Measured library spectrum" });
+    fact = `<span class="k">Cosine</span><span class="mono">${e.lib1.score == null ? "n/a" : e.lib1.score.toFixed(2)}</span><span class="k">Matched</span><span class="mono">${e.lib1.pairs.length} of ${e.lib1.query.length} peaks</span>`;
+  } else if (e.lib2 && e.lib2.ranked && e.lib2.ranked.length) {
+    const top = e.lib2.ranked[0];
+    chart = fragments(e.lib2.observed, top.predicted, top.matched_mz, { height: 200 });
+    fact = `<span class="k">Mass window</span><span class="mono">${e.lib2.ladder[e.lib2.ladder.length - 1].n} of ${n(e.lib2.ladder[0].n)}</span><span class="k">Explained</span><span class="mono">${pc(top.explained)}% of intensity</span>`;
+  }
+  body.innerHTML = `
+    ${m && m.source === "Library 2" ? `<div class="warn"><span class="dot d-l2" style="margin-top:5px"></span><span><b>Weaker evidence.</b> Named from predicted fragments, not a measured spectrum.</span></div>` : ""}
+    <div class="row between sp16"><div><div class="title mono">${m ? esc(m.formula) : "Not named"}</div><div class="small sp8">${m ? `<span class="src"><span class="dot ${SRC_DOT[m.source]}"></span>${esc(m.source)}</span>` : ""}</div></div>
+      <a class="btn sm" href="#/spectrum/${encodeURIComponent(sid)}">Spectrum ${esc(sid)}</a></div>
+    ${m ? `<div class="row sp16" style="align-items:flex-start;gap:16px;flex-wrap:nowrap"><canvas id="lig3d"></canvas><div class="facts" style="flex:1">${fact}<span class="k">Docking</span><span>${e.docking ? `<span class="mono">${e.docking.score}</span>` : `<span class="tiny">no docking yet</span>`}</span></div></div>` : ""}
+    ${chart ? `<div class="sp16">${chart}</div>` : ""}
+    <details class="sp16"><summary>What we don't know (${e.unknown.length})</summary><ul class="unknowns sp16">${e.unknown.map((u) => `<li>${esc(u)}</li>`).join("")}</ul></details>`;
+  if (m) {
+    const lig = await api(`/api/ligand3d?smiles=${encodeURIComponent(m.smiles)}`);
+    const cv = document.getElementById("lig3d");
+    if (cv && !lig.error) { const v = window.Viz3D(cv, { width: 220, height: 170, spin: 0.5 }); v.ligand(lig); viewerViews.push(v); }
+  }
+}
+
+// ------------------------------------------------------------------ triage
+const T = JSON.parse(sessionStorage.getItem("triage") || "null") || { state: "all", layout: "all", format: "all", header: "all", review: "all" };
+async function viewTriage() {
+  const [rows, run] = await Promise.all([api("/api/panels"), api("/api/run")]);
+  chrome({ example: run.example, here: "triage" });
+  if (!rows.length) { $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">Nothing to review yet</h2><p class="sp24"><a class="btn fill" href="#/">Start a run</a></p></div>`; return; }
+  const list = rows.filter((x) => ["state", "layout", "format", "header", "review"].every((k) => T[k] === "all" || x[k] === T[k]));
+  sessionStorage.setItem("order", JSON.stringify(list.map((x) => x.id)));
+  const reviewed = rows.filter((x) => x.review !== "not_reviewed").length;
+  const count = (st) => rows.filter((x) => x.state === st).length;
+  const sel = (k, vals) => `<select data-k="${k}">${[["all", `Any ${k}`], ...vals].map(([v, l]) => `<option value="${v}" ${T[k] === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  $view.innerHTML = `
+    <div class="row between sp16"><h1 class="display">Triage</h1>
+      <div class="stat" style="text-align:right"><div class="k" style="justify-content:flex-end">Reviewed</div><div class="v"><span data-count="${reviewed}">0</span> <small>of ${n(rows.length)}</small></div>
+        <div class="bar" style="width:220px;margin-left:auto"><span style="width:${(100 * reviewed) / rows.length}%;background:var(--ink)"></span></div></div></div>
+    <div class="row between sp24">
+      <div class="row">${[["all", "All", rows.length], ["hit", "Hit", count("hit")], ["unsure", "Model unsure", count("unsure")], ["no_signal", "No signal", count("no_signal")]]
+        .map(([k, l, c]) => `<button class="chip ${T.state === k ? "on" : ""}" data-state="${k}">${k === "all" ? "" : `<span class="dot d-${k}"></span>`}${l} <b>${n(c)}</b></button>`).join("")}</div>
+      <div class="row">${sel("layout", [["single", "Single"], ["stacked", "Stacked"]])}${sel("format", [...new Set(rows.map((x) => x.format))].sort().map((f) => [f, f]))}${sel("header", [["printed", "Header printed"], ["none", "No header"]])}${sel("review", [["not_reviewed", "Not reviewed"], ["confirmed", "Confirmed"], ["rejected", "Rejected"]])}</div>
+    </div>
+    <p class="tiny sp16">Hit: named by a measured spectrum. Model unsure: predicted fragments only, unnamed, or a reader warning. No signal: no peaks. ${n(list.length)} shown.</p>
+    <div id="grid" class="sp16" style="position:relative"></div>`;
+  $view.querySelectorAll("[data-state]").forEach((b) => (b.onclick = () => { T.state = b.dataset.state; sessionStorage.setItem("triage", JSON.stringify(T)); viewTriage(); }));
+  $view.querySelectorAll("select[data-k]").forEach((s) => (s.onchange = () => { T[s.dataset.k] = s.value; sessionStorage.setItem("triage", JSON.stringify(T)); viewTriage(); }));
+  const INKS = { hit: "#1a1714", unsure: "#8a837a", no_signal: "#cfcac3" };
+  const grid = document.getElementById("grid"), CW = 172, CH = 104, GAP = 12;
+  let cols = 1, drawn = "";
+  const layout = () => { cols = Math.max(1, Math.floor((grid.clientWidth + GAP) / (CW + GAP))); grid.style.height = `${Math.ceil(list.length / cols) * (CH + GAP)}px`; drawn = ""; paint(); };
+  const paint = () => {
+    const top = grid.getBoundingClientRect().top + window.scrollY;
+    const first = Math.max(0, Math.floor((window.scrollY - top) / (CH + GAP)) - 2);
+    const last = Math.min(Math.ceil(list.length / cols), Math.ceil((window.scrollY - top + window.innerHeight) / (CH + GAP)) + 2);
+    if (`${first}:${last}:${cols}` === drawn) return;
+    drawn = `${first}:${last}:${cols}`;
+    const frag = document.createDocumentFragment();
+    for (let row = first; row < last; row++) for (let c = 0; c < cols; c++) {
+      const x = list[row * cols + c];
+      if (!x) break;
+      const a = document.createElement("a");
+      a.className = "tcell"; a.href = `#/spectrum/${encodeURIComponent(x.id)}`; a.title = `${x.id}: ${STATE_LABEL[x.state]}, ${x.why}`;
+      a.style.cssText = `left:${c * (CW + GAP)}px;top:${row * (CH + GAP)}px;width:${CW}px;height:${CH}px`;
+      const cv = document.createElement("canvas"); cv.width = (CW - 20) * 2; cv.height = 120;
+      const g = cv.getContext("2d"); g.scale(2, 2);
+      window.Plots.mini(g, x.peaks, 0, 0, CW - 20, 58, INKS[x.state]);
+      const cap = document.createElement("div"); cap.className = "cap";
+      cap.innerHTML = `<b>${esc(x.id)}</b><span class="src"><span class="dot d-${x.state}"></span>${x.review === "not_reviewed" ? "" : esc(REVIEW_LABEL[x.review])}</span>`;
+      a.append(cv, cap); frag.appendChild(a);
+    }
+    grid.replaceChildren(frag);
   };
-}
-const fmtErr = (e) => (e >= 0.01 ? e.toFixed(2) : e >= 0.0001 ? e.toFixed(4) : e.toExponential(0));
-function provenanceNote(d) {
-  const c = d.calibration;
-  const scale = c ? `One pixel on this panel spans ${c.mz_per_px.toFixed(3)} m/z${c.axis_to != null ? `: the axis runs ${c.axis_from.toFixed(1)} to ${c.axis_to.toFixed(1)} m/z across a plot box ${Math.round(c.plot_width_px)} pixels wide` : ""}, fitted from ${c.n_points} bar positions. An m/z read from a bar can't be closer than that. One read from a printed label is as good as the label's last digit.`
-    : "This panel has no bar positions, so the pixel scale is unknown.";
-  const src = d.sources_recorded ? "" : " The extractor doesn't yet record which peaks came from a printed label, so the error shown is the bar-position bound.";
-  return `<p class="data gap" style="max-width:560px">${scale}${src}</p>`;
+  const onScroll = () => requestAnimationFrame(paint);
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", layout);
+  onLeave(() => { window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", layout); });
+  layout();
 }
 
-// ------------------------------------------------------------------ spectrum detail: the image and what was found on it
+// ------------------------------------------------------------------ spectrum detail
+const fmtErr = (e) => (e >= 0.01 ? e.toFixed(2) : e >= 0.0001 ? e.toFixed(4) : e.toExponential(0));
+function reviewControls(state) {
+  return `<span class="small">Your call</span><span class="chip ${state === "confirmed" ? "on" : ""}" data-review="confirmed"><span class="dot d-hit"></span>Confirm <kbd>C</kbd></span>
+    <span class="chip ${state === "rejected" ? "on" : ""}" data-review="rejected"><span class="dot" style="background:var(--critical)"></span>Reject <kbd>R</kbd></span>
+    ${state !== "not_reviewed" ? `<button class="btn sm ghost" data-review="not_reviewed">Clear</button>` : ""}`;
+}
 async function viewSpectrum(id) {
   const [d, r] = await Promise.all([api(`/api/spectrum/${encodeURIComponent(id)}`), api("/api/run")]);
-  chrome({ example: r.example, here: "results" });
-  if (d.error) { $view.innerHTML = r.run_dir ? `<p class="prose">Spectrum ${esc(id)} isn't in this run. <a href="#/triage">See every spectrum in the run</a></p>` : `<p class="prose">No run is open. <a href="#/">Start a run</a> or open the last one.</p>`; return; }
-  const hasBoxes = !!d.plot_box_px && d.peaks.some((p) => p.px);
-  $view.innerHTML = `<p class="data muted"><a href="#/results">Results</a>, <a href="#/triage">Triage</a>, <a href="#/run?stage=read&id=${encodeURIComponent(d.id)}">as read during the run</a></p>
-    <h1 class="gap">${esc(d.id)}</h1>
-    <p class="data muted gap">${esc(d.image)}${d.n_panels > 1 ? `, panel ${"abcdefgh"[d.panel]} of ${d.n_panels}` : ""}, ${d.peaks.length} peaks found</p>
-    <p class="gap">Model: ${STATE_LABEL[d.state] || "unknown"}, ${esc(d.why || "")}.</p>
-    <div class="actions gap" id="review">${reviewControls(d.review)}</div>
-    <p class="data muted gap" id="keys"></p>
-    <div class="two gap2">
-      <div>
-        ${d.has_image ? `<div class="imgwrap"><canvas id="cv"></canvas></div>
-          <p class="data gap">${hasBoxes ? `<label><input type="checkbox" id="det" checked> Show detections</label> <span class="muted">A ring marks the top of each bar the reader found. A bar with no ring was missed.</span>`
-            : `<span class="muted">This run has no detection positions for this panel${r.example ? ", because the example replay uses the example's own peak lists" : ""}.</span>`}</p>`
-          : `<p class="muted">The original image isn't available to this app.</p>`}
-        <div class="section">${spectrum(d.peaks.map((p) => [p.mz, p.int]))}</div>
-      </div>
-      <div>
-        <h2>Peaks</h2>
-        ${provenanceNote(d)}
-        <table class="data gap peaks"><thead><tr><th>m/z</th><th>read from</th><th>error</th><th>intensity</th></tr></thead><tbody>
-          ${d.peaks.map((p, k) => `<tr data-k="${k}"><td class="mono-num">${p.mz.toFixed(4)}</td><td>${p.source === "label" ? "printed label" : p.source === "bar" ? "bar position" : `<span class="muted">not recorded</span>`}</td><td class="mono-num">${p.error == null ? `<span class="muted">unknown</span>` : `${p.source ? "" : "up to "}±${fmtErr(p.error)}`}</td><td class="mono-num">${(p.int * 100).toFixed(1)}%</td></tr>`).join("") || `<tr><td>No peaks found.</td></tr>`}
-        </tbody></table>
-        <p class="data muted gap">Intensity is each bar's height over the tallest bar in the panel.</p>
-        <h2 class="section">Header</h2>
-        <p class="data muted gap">Read by OCR from the text printed on the image. Fields not printed are left out of the MGF.</p>
-        <table class="data gap"><tbody>${d.header.map((h) => `<tr><td>${h.key}</td><td class="${h.value ? "" : "muted"}">${h.value ? esc(h.value) : "not on the image"}</td></tr>`).join("")}</tbody></table>
-        ${d.notes ? `<p class="data muted gap">Reader note: ${esc(d.notes)}</p>` : ""}
-      </div>
-    </div>`;
-  bindReview(d.id);
-  // keyboard: J next, K previous, C confirm, R reject, space toggles the detections
+  chrome({ example: r.example, here: "triage" });
+  if (d.error) { $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">${r.run_dir ? `${esc(id)} isn't in this run` : "No run is open"}</h2><p class="sp24"><a class="btn fill" href="#/${r.run_dir ? "triage" : ""}">${r.run_dir ? "Back to triage" : "Start a run"}</a></p></div>`; return; }
   let order = JSON.parse(sessionStorage.getItem("order") || "[]");
   if (!order.includes(d.id)) { order = (await api("/api/panels")).map((x) => x.id); sessionStorage.setItem("order", JSON.stringify(order)); }
-  const at = order.indexOf(d.id);
-  document.getElementById("keys").innerHTML = `${n(at + 1)} of ${n(order.length)} in the triage order. ${at > 0 ? `<a href="#/spectrum/${encodeURIComponent(order[at - 1])}">Previous</a>` : `<span class="muted">Previous</span>`}, ${at < order.length - 1 ? `<a href="#/spectrum/${encodeURIComponent(order[at + 1])}">next</a>` : `<span class="muted">next</span>`}. J and K move, C confirms, R rejects, space shows or hides the detections.`;
-  const keys = async (e) => {
-    if (e.target.closest("input, select, textarea") && e.key !== " ") return;
-    const k = e.key.toLowerCase();
-    if (k === "j" && at < order.length - 1) location.hash = `#/spectrum/${encodeURIComponent(order[at + 1])}`;
-    else if (k === "k" && at > 0) location.hash = `#/spectrum/${encodeURIComponent(order[at - 1])}`;
-    else if (k === "c" || k === "r") {
-      const status = k === "c" ? "confirmed" : "rejected";
-      await api("/api/review", { id: d.id, status });
-      document.getElementById("review").innerHTML = reviewControls(status);
-    } else if (e.key === " ") {
-      const det = document.getElementById("det");
-      if (det) { e.preventDefault(); det.checked = !det.checked; det.dispatchEvent(new Event("change")); }
-    }
+  const at = order.indexOf(d.id), prev = order[at - 1], next = order[at + 1];
+  const hasBoxes = !!d.plot_box_px && d.peaks.some((p) => p.px), c = d.calibration;
+  const mol = (await api("/api/results")).molecules.find((m) => m.id === d.id);
+  $view.innerHTML = `
+    <div class="row between sp16"><div><p class="small"><a href="#/triage">Triage</a>, ${esc(d.image)}${d.n_panels > 1 ? `, panel ${"abcdefgh"[d.panel]} of ${d.n_panels}` : ""}</p>
+      <h1 class="display mono sp8" style="font-family:var(--mono);font-weight:300">${esc(d.id)}</h1></div>
+      <div class="row">${prev ? `<a class="btn sm" href="#/spectrum/${encodeURIComponent(prev)}">← <kbd>K</kbd></a>` : ""}<span class="mono" style="color:var(--smoke)">${n(at + 1)} / ${n(order.length)}</span>${next ? `<a class="btn sm" href="#/spectrum/${encodeURIComponent(next)}"><kbd>J</kbd> →</a>` : ""}</div></div>
+    <div class="row sp16"><span class="chip"><span class="dot d-${d.state}"></span>${STATE_LABEL[d.state] || ""}</span><span class="small">${esc(d.why || "")}</span></div>
+    <div class="detail sp24">
+      <div style="display:grid;gap:16px">
+        ${d.has_image ? `<div class="card white imgcard"><canvas id="cv"></canvas>
+          <div class="row between sp16">${hasBoxes ? `<label class="toggle"><input type="checkbox" id="det" checked> Detections <kbd>space</kbd></label><span class="tiny">A ring marks each bar found. No ring, missed.</span>` : `<span class="tiny">No detection positions in this run${r.example ? " (example replay)" : ""}</span>`}</div></div>` : ""}
+        <div class="card white"><div class="row between"><span class="title">Extracted spectrum</span><span class="small">what goes into spectra.mgf</span></div><div class="sp16">${spectrum(d.peaks.map((p) => [p.mz, p.int]))}</div></div>
+      </div>
+      <div style="display:grid;gap:16px">
+        <div class="card"><div class="row" id="review">${reviewControls(d.review)}</div></div>
+        ${mol ? `<div class="card"><div class="row between"><span class="title mono">${esc(mol.candidates[0].formula)}</span><span class="src"><span class="dot ${SRC_DOT[mol.candidates[0].source]}"></span>${esc(mol.candidates[0].source)}</span></div><canvas id="lig3d" class="sp16"></canvas></div>` : ""}
+        <div class="card"><div class="row between"><span class="title">Peaks</span><span class="small">${d.peaks.length}</span></div>
+          <p class="tiny sp8">${c ? `1 pixel = ${c.mz_per_px.toFixed(3)} m/z, axis ${c.axis_from.toFixed(0)} to ${c.axis_to == null ? "?" : c.axis_to.toFixed(0)}. ` : ""}${d.sources_recorded ? "" : "Label or bar not recorded yet, so errors are the bar bound."}</p>
+          <div class="scroll sp8"><table class="peaks"><thead><tr><th>m/z</th><th>from</th><th>±</th><th>int</th></tr></thead><tbody>
+          ${d.peaks.map((p, k) => `<tr data-k="${k}"><td class="mono">${p.mz.toFixed(4)}</td><td class="small">${p.source === "label" ? "label" : p.source === "bar" ? "bar" : "?"}</td><td class="mono">${p.error == null ? "?" : fmtErr(p.error)}</td><td class="mono">${(p.int * 100).toFixed(0)}%</td></tr>`).join("") || `<tr><td>No peaks</td></tr>`}</tbody></table></div></div>
+        <div class="card"><div class="title">Header</div><p class="tiny sp8">Read from the printed text</p><div class="facts sp16">${d.header.map((h) => `<span class="k mono">${h.key}</span><span class="${h.value ? "mono" : "tiny"}">${h.value ? esc(h.value) : "not printed"}</span>`).join("")}</div></div>
+      </div>
+    </div>`;
+  const box = document.getElementById("review");
+  box.onclick = async (ev) => { const b = ev.target.closest("[data-review]"); if (!b) return; await api("/api/review", { id: d.id, status: b.dataset.review }); box.innerHTML = reviewControls(b.dataset.review); };
+  const views = [];
+  if (mol) api(`/api/ligand3d?smiles=${encodeURIComponent(mol.candidates[0].smiles)}`).then((lig) => {
+    const cv = document.getElementById("lig3d");
+    if (cv && !lig.error) { const v = window.Viz3D(cv, { width: 330, height: 200, spin: 0.5 }); v.ligand(lig); views.push(v); }
+  });
+  onLeave(() => views.forEach((v) => v.destroy()));
+  const keys = async (ev) => {
+    if (ev.target.closest("input:not([type=checkbox]), select, textarea")) return;
+    const k = ev.key.toLowerCase();
+    if (k === "j" && next) location.hash = `#/spectrum/${encodeURIComponent(next)}`;
+    else if (k === "k" && prev) location.hash = `#/spectrum/${encodeURIComponent(prev)}`;
+    else if (k === "c" || k === "r") { const st = k === "c" ? "confirmed" : "rejected"; await api("/api/review", { id: d.id, status: st }); box.innerHTML = reviewControls(st); }
+    else if (ev.key === " ") { const det = document.getElementById("det"); if (det) { ev.preventDefault(); det.checked = !det.checked; draw(); } }
   };
   document.addEventListener("keydown", keys);
   onLeave(() => document.removeEventListener("keydown", keys));
@@ -354,24 +430,23 @@ async function viewSpectrum(id) {
     const b = d.plot_box_px;
     let y0 = 0, y1 = img.naturalHeight;
     if (d.n_panels > 1 && b) { const h = b[3] - b[1]; y0 = Math.max(0, b[1] - 0.35 * h); y1 = Math.min(img.naturalHeight, b[3] + 0.3 * h); }
-    const W = Math.min(960, cv.parentElement.clientWidth), sc = W / img.naturalWidth;
-    cv.width = W; cv.height = Math.round((y1 - y0) * sc);
-    const g = cv.getContext("2d");
-    g.drawImage(img, 0, y0, img.naturalWidth, y1 - y0, 0, 0, W, cv.height);
+    const W = cv.parentElement.clientWidth - 28, sc = W / img.naturalWidth;
+    cv.width = W * 2; cv.height = Math.round((y1 - y0) * sc) * 2;
+    cv.style.height = `${Math.round((y1 - y0) * sc)}px`;
+    const g = cv.getContext("2d"); g.scale(2, 2);
+    g.drawImage(img, 0, y0, img.naturalWidth, y1 - y0, 0, 0, W, (y1 - y0) * sc);
     const det = document.getElementById("det");
     if (!hasBoxes || (det && !det.checked)) return;
-    g.save(); g.translate(0, -y0 * sc);
-    g.strokeStyle = "#0C0C0C"; g.lineWidth = 1; g.setLineDash([4, 3]);
-    g.strokeRect(b[0] * sc + 0.5, b[1] * sc + 0.5, (b[2] - b[0]) * sc, (b[3] - b[1]) * sc);
-    g.setLineDash([]);
+    g.translate(0, -y0 * sc);
+    g.strokeStyle = "rgba(4,71,255,.55)"; g.lineWidth = 1; g.setLineDash([5, 4]);
+    g.strokeRect(b[0] * sc, b[1] * sc, (b[2] - b[0]) * sc, (b[3] - b[1]) * sc); g.setLineDash([]);
     d.peaks.forEach((p, k) => {
       if (!p.px) return;
-      const x = p.px[0] * sc, y = p.px[1] * sc, rad = k === hl ? 7 : 4;
-      g.lineWidth = 3; g.strokeStyle = "#F6F7F8"; g.beginPath(); g.arc(x, y, rad, 0, 7); g.stroke();   // halo so the ring reads on any colour
-      g.lineWidth = k === hl ? 2 : 1.25; g.strokeStyle = "#0C0C0C"; g.beginPath(); g.arc(x, y, rad, 0, 7); g.stroke();
-      if (k === hl) { g.beginPath(); g.moveTo(x, y + rad); g.lineTo(x, b[3] * sc); g.stroke(); }
+      const x = p.px[0] * sc, y = p.px[1] * sc, rad = k === hl ? 7 : 4.5;
+      g.fillStyle = k === hl ? "#ff4704" : "#0447ff"; g.strokeStyle = "#fff"; g.lineWidth = 2;
+      g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill(); g.stroke();
+      if (k === hl) { g.strokeStyle = "#ff4704"; g.beginPath(); g.moveTo(x, y + rad); g.lineTo(x, b[3] * sc); g.stroke(); }
     });
-    g.restore();
   };
   img.onload = draw;
   const det = document.getElementById("det");
@@ -384,85 +459,13 @@ async function viewSpectrum(id) {
   onLeave(() => window.removeEventListener("resize", draw));
 }
 
-// ------------------------------------------------------------------ triage: every panel at once, virtualised
-const STATE_LABEL = { hit: "Hit", unsure: "Model unsure", no_signal: "No signal" };
-const STATE_INK = { hit: "#0C0C0C", unsure: "#8A8C8F", no_signal: "#D4D5D7" };
-const REVIEW_LABEL = { not_reviewed: "Not reviewed", confirmed: "Confirmed", rejected: "Rejected", unsure: "Marked unsure" };
-const T = JSON.parse(sessionStorage.getItem("triage") || "null") || { state: "all", layout: "all", format: "all", header: "all", review: "all" };
-function triageFilter(rows) {
-  return rows.filter((r) => (T.state === "all" || r.state === T.state) && (T.layout === "all" || r.layout === T.layout) &&
-    (T.format === "all" || r.format === T.format) && (T.header === "all" || r.header === T.header) && (T.review === "all" || r.review === T.review));
-}
-async function viewTriage() {
-  const [rows, run] = await Promise.all([api("/api/panels"), api("/api/run")]);
-  chrome({ example: run.example, here: "triage" });
-  if (!rows.length) { $view.innerHTML = `<h1>Triage</h1><p class="prose gap">No extracted files yet, so nothing to review. <a href="#/">Start a run</a>.</p>`; return; }
-  const count = (k, v) => rows.filter((r) => r[k] === v).length;
-  const opt = (k, vals, labels) => `<select data-k="${k}">${[["all", "any"], ...vals.map((v, i) => [v, labels ? labels[i] : v])].map(([v, l]) => `<option value="${v}" ${T[k] === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
-  const list = triageFilter(rows);
-  sessionStorage.setItem("order", JSON.stringify(list.map((r) => r.id)));
-  const reviewed = rows.filter((r) => r.review !== "not_reviewed").length;
-  $view.innerHTML = `<h1>Triage</h1>
-    <p class="gap"><span class="mono-num">${n(reviewed)}</span> of ${n(rows.length)} spectra reviewed.</p>
-    <p class="data gap">${["all", "hit", "unsure", "no_signal"].map((k) => k === T.state
-        ? `<strong>${k === "all" ? "All" : STATE_LABEL[k]} ${n(k === "all" ? rows.length : count("state", k))}</strong>`
-        : `<button class="link" data-state="${k}">${k === "all" ? "All" : STATE_LABEL[k]} ${n(k === "all" ? rows.length : count("state", k))}</button>`).join(", ")}</p>
-    <p class="data gap">Layout ${opt("layout", ["single", "stacked"])}, format ${opt("format", [...new Set(rows.map((r) => r.format))].sort())}, header ${opt("header", ["printed", "none"], ["printed", "not printed"])}, review ${opt("review", ["not_reviewed", "confirmed", "rejected"], ["not reviewed", "confirmed", "rejected"])}</p>
-    <p class="data muted gap">Hit: peaks read and named by a measured spectrum. Model unsure: named only from predicted fragments, not named, or the reader left a warning. No signal: no peaks read. Showing ${n(list.length)}.</p>
-    <div id="grid" class="gap2" style="position:relative"></div>`;
-  $view.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { T.state = b.dataset.state; sessionStorage.setItem("triage", JSON.stringify(T)); viewTriage(); });
-  $view.querySelectorAll("select[data-k]").forEach((sel) => sel.onchange = () => { T[sel.dataset.k] = sel.value; sessionStorage.setItem("triage", JSON.stringify(T)); viewTriage(); });
-
-  // virtual grid: fixed cells, only the rows near the viewport exist in the DOM
-  const grid = document.getElementById("grid"), CW = 168, CH = 92, GAP = 12;
-  let cols = 1, drawn = "";
-  const layout = () => {
-    cols = Math.max(1, Math.floor((grid.clientWidth + GAP) / (CW + GAP)));
-    grid.style.height = `${Math.ceil(list.length / cols) * (CH + GAP)}px`;
-    drawn = ""; paint();
-  };
-  const paint = () => {
-    const top = grid.getBoundingClientRect().top + window.scrollY;
-    const first = Math.max(0, Math.floor((window.scrollY - top) / (CH + GAP)) - 2);
-    const last = Math.min(Math.ceil(list.length / cols), Math.ceil((window.scrollY - top + window.innerHeight) / (CH + GAP)) + 2);
-    const key = `${first}:${last}:${cols}`;
-    if (key === drawn) return;
-    drawn = key;
-    const frag = document.createDocumentFragment();
-    for (let row = first; row < last; row++) for (let c = 0; c < cols; c++) {
-      const r = list[row * cols + c];
-      if (!r) break;
-      const a = document.createElement("a");
-      a.href = `#/spectrum/${encodeURIComponent(r.id)}`;
-      a.title = `${r.id}: ${STATE_LABEL[r.state]}, ${r.why}`;
-      a.style.cssText = `position:absolute;left:${c * (CW + GAP)}px;top:${row * (CH + GAP)}px;width:${CW}px;height:${CH}px;text-decoration:none`;
-      const cv = document.createElement("canvas");
-      cv.width = CW; cv.height = 64;
-      cv.style.cssText = `display:block;border-bottom:1px solid ${STATE_INK[r.state]};background:${r.state === "no_signal" ? "#EEEFF0" : "transparent"}`;
-      window.Plots.mini(cv.getContext("2d"), r.peaks, 0, 0, CW, 63, STATE_INK[r.state]);
-      const cap = document.createElement("div");
-      cap.className = "data";
-      cap.style.cssText = "display:flex;justify-content:space-between;padding-top:6px";
-      cap.innerHTML = `<span>${esc(r.id)}</span><span class="muted">${r.review === "not_reviewed" ? STATE_LABEL[r.state].toLowerCase() : REVIEW_LABEL[r.review].toLowerCase()}</span>`;
-      a.append(cv, cap);
-      frag.appendChild(a);
-    }
-    grid.replaceChildren(frag);
-  };
-  const onScroll = () => requestAnimationFrame(paint);
-  window.addEventListener("scroll", onScroll, { passive: true });
-  window.addEventListener("resize", layout);
-  onLeave(() => { window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", layout); });
-  layout();
-}
-
 // ------------------------------------------------------------------ router
 function route() {
   cleanup.forEach((f) => f()); cleanup = [];
-  background(null);
+  viewerViews.forEach((v) => v.destroy()); viewerViews = [];
   const [, rawPage, arg] = (location.hash || "#/").split("/");
   const page = (rawPage || "").split("?")[0];
-  ({ "": viewStart, run: viewRun, results: viewResults, triage: viewTriage, spectrum: () => viewSpectrum(decodeURIComponent(arg || "")) }[page] || viewStart)();
+  ({ "": viewStart, run: viewRun, results: viewResults, triage: viewTriage, spectrum: () => viewSpectrum(decodeURIComponent((arg || "").split("?")[0])) }[page] || viewStart)();
   window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", route);
