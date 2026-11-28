@@ -1,0 +1,15 @@
+{
+  "image": "0004.png",
+  "panels": [
+    {
+      "spectrum_id": "0004a",
+      "peaks": [[71.25, 0.5], [112.5, 1.0]],
+      "header": {"PEPMASS": 200.1200, "ADDUCT": "[M+H]+", "CHARGE": "1+"}
+    },
+    {
+      "spectrum_id": "0004b",
+      "peaks": [[82.5, 0], [123.75, 1.0]],
+      "header": {"IONMODE": "positive"}
+    }
+  ]
+}
