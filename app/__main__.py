@@ -347,6 +347,54 @@ def binding() -> dict:
     return {"source": str(src), "has_rows": bool(rows), "targets": [{"id": k, "picks": v} for k, v in targets.items()]}
 
 
+def load_reviews() -> dict[str, dict]:
+    return {r["spectrum_id"]: r for r in read_csv(CFG["review"] / "flags.csv")}
+
+
+def save_review(sid: str, status: str, note: str = "") -> None:
+    if status not in REVIEW_STATES:
+        raise ValueError(status)
+    rows = load_reviews()
+    rows[sid] = {"spectrum_id": sid, "status": status, "note": note.replace("\n", " ")[:300],
+                 "time": time.strftime("%Y-%m-%d %H:%M")}
+    CFG["review"].mkdir(parents=True, exist_ok=True)
+    with (CFG["review"] / "flags.csv").open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=["spectrum_id", "status", "note", "time"])
+        w.writeheader()
+        w.writerows(sorted(rows.values(), key=lambda r: r["spectrum_id"]))
+
+
+def panel_index() -> list[dict]:
+    """One row per panel for the triage grid. Cached until the run's files change."""
+    files = panel_files()
+    sig = (str(CFG["run_dir"]), len(files), files[-1].stat().st_mtime if files else 0,
+           *(p.stat().st_mtime if p and p.exists() else 0 for p in (run_path("ids_library1.csv"), run_path("ids_library2.csv"), run_path("answers.csv"))))
+    if MEMO.get("index_sig") != sig:
+        named = {m["id"]: m["candidates"][0]["source"] for m in molecules()}
+        rows = []
+        for image, k, n, p in iter_panels():
+            peaks = p.get("peaks") or []
+            sid = p["spectrum_id"]
+            src = named.get(sid)
+            notes = (p.get("notes") or "").strip()
+            if not peaks:
+                state, why = "no_signal", notes or "no peaks read"
+            elif src in ("Library 1", "Answer key"):
+                state, why = ("unsure", f"named, but the reader noted: {notes}") if notes and not notes.startswith("replayed") else ("hit", f"named by {src}")
+            elif src == "Library 2":
+                state, why = "unsure", "named only from predicted fragments"
+            else:
+                state, why = "unsure", f"peaks read, no molecule named{', ' + notes if notes else ''}"
+            hdr = p.get("header") or {}
+            rows.append({"id": sid, "image": image, "state": state, "why": why, "named_by": src or "",
+                         "peaks": [[round(mz, 2), round(it, 3)] for mz, it in peaks],
+                         "layout": "stacked" if n > 1 else "single", "format": Path(image).suffix.lstrip(".").upper().replace("JPEG", "JPG"),
+                         "header": "printed" if hdr else "none"})
+        MEMO["index"], MEMO["index_sig"] = rows, sig
+    reviews = load_reviews()
+    return [{**r, "review": reviews.get(r["id"], {}).get("status", "not_reviewed")} for r in MEMO["index"]]
+
+
 def structure_svg(smiles: str) -> str | None:
     from rdkit import Chem, RDLogger
     from rdkit.Chem.Draw import rdMolDraw2D
@@ -709,7 +757,9 @@ def spectrum_detail(sid: str) -> dict | None:
             pk["error"] = cal["mz_per_px"]
         else:
             pk["error"] = None
+    row = next((r for r in panel_index() if r["id"] == sid), {})
     return {"id": sid, "image": image, "panel": k, "n_panels": n, "plot_box_px": p.get("plot_box_px"),
+            "state": row.get("state"), "why": row.get("why"), "review": row.get("review", "not_reviewed"),
             "peaks": peaks, "calibration": cal, "sources_recorded": bool(sources),
             "header": [{"key": h, "value": (p.get("header") or {}).get(h)} for h in HEADER_ORDER],
             "notes": p.get("notes", ""), "has_image": bool(CFG["images"] and (CFG["images"] / image).exists())}
@@ -786,6 +836,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/spectrum/"):
             d = spectrum_detail(path.rsplit("/", 1)[1])
             return self._json(d) if d else self._json({"error": "not found"}, 404)
+        if path == "/api/panels":
+            return self._json(panel_index())
         if path == "/api/structure.svg":
             svg = structure_svg(arg("smiles") or "")
             return self._send(svg.encode(), "image/svg+xml") if svg else self._send(b"", "text/plain", 404)
@@ -834,6 +886,12 @@ class Handler(BaseHTTPRequestHandler):
                     open_run(last)
                 return self._json({"ok": bool(last)})
             return self._json({"ok": True, "n_images": len(image_files(CFG["images"]))})
+        if path == "/api/review":
+            try:
+                save_review(str(body["id"]), str(body["status"]), str(body.get("note", "")))
+            except (KeyError, ValueError):
+                return self._json({"error": f"status must be one of {', '.join(REVIEW_STATES)}"}, 400)
+            return self._json({"ok": True})
         if path == "/api/run":
             if not image_files(CFG["images"]):
                 return self._json({"ok": False, "error": "No PNG or JPG images in that folder."}, 400)

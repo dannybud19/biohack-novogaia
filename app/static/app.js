@@ -12,7 +12,7 @@ const onLeave = (f) => cleanup.push(f);
 function chrome({ example = false, here = "" } = {}) {
   document.getElementById("banner").innerHTML = example
     ? `<div class="example-banner">Example run: invented data from the organisers' example set. <span>Nothing on these screens is a real result.</span></div>` : "";
-  const links = [["", "Start"], ["run", "Run"], ["results", "Results"]];
+  const links = [["", "Start"], ["run", "Run"], ["results", "Results"], ["triage", "Triage"]];
   document.getElementById("nav").innerHTML = `<a class="name" href="#/">Spectra</a>` +
     links.slice(1).map(([k, l]) => `<a href="#/${k}" class="${here === k ? "here" : ""}">${l}</a>`).join("");
 }
@@ -173,6 +173,7 @@ async function viewResults() {
     <h1>Results</h1>
     <p class="prose gap">${n(s.spectra)} spectra read from ${n(s.images)} images, ${n(s.with_peaks)} with peaks. ${r.example ? `${n(r.molecules.length)} molecules from the answer key.` : `${n(s.lib1)} named by Library 1, ${n(s.lib2)} by Library 2.`}</p>
     ${accuracyLine(r.accuracy)}
+    <p class="gap"><a href="#/triage">Review all ${n(s.spectra)} spectra</a></p>
     <section class="section"><h2>Binders</h2>
       ${r.binding.has_rows ? `<table class="gap"><thead><tr><th>Protein</th><th>Rank 1</th><th>Rank 2</th><th>Rank 3</th></tr></thead><tbody>
         ${r.binding.targets.map((t) => `<tr><td>${esc(t.id.replace("target_", "Protein "))}</td>${[0, 1, 2].map((k) => `<td>${t.picks[k] ? `<button class="link" data-ev="${esc(t.id)}|${esc(t.picks[k].spectrum_id)}">${esc(t.picks[k].spectrum_id)}${molOf(r, t.picks[k].spectrum_id)}</button>` : `<span class="muted">none</span>`}</td>`).join("")}</tr>`).join("")}
@@ -253,6 +254,21 @@ document.addEventListener("click", (e) => {
   if (e.target.id === "bystyle") { const t = document.getElementById("styles"); t.hidden = !t.hidden; e.target.textContent = t.hidden ? "Accuracy by image style" : "Hide accuracy by image style"; }
 });
 
+function reviewControls(state) {
+  return `<span>Your call: <strong>${REVIEW_LABEL[state] || REVIEW_LABEL.not_reviewed}</strong></span>
+    <button class="action" data-review="confirmed">Confirm</button>
+    <button class="link" data-review="rejected">Reject</button>
+    ${state !== "not_reviewed" ? `<button class="link" data-review="not_reviewed">Clear</button>` : ""}`;
+}
+function bindReview(id) {
+  const box = document.getElementById("review");
+  box.onclick = async (e) => {
+    const b = e.target.closest("[data-review]");
+    if (!b) return;
+    await api("/api/review", { id, status: b.dataset.review });
+    box.innerHTML = reviewControls(b.dataset.review);
+  };
+}
 const fmtErr = (e) => (e >= 0.01 ? e.toFixed(2) : e >= 0.0001 ? e.toFixed(4) : e.toExponential(0));
 function provenanceNote(d) {
   const c = d.calibration;
@@ -271,6 +287,8 @@ async function viewSpectrum(id) {
   $view.innerHTML = `<p class="data muted"><a href="#/results">Results</a></p>
     <h1 class="gap">${esc(d.id)}</h1>
     <p class="data muted gap">${esc(d.image)}${d.n_panels > 1 ? `, panel ${"abcdefgh"[d.panel]} of ${d.n_panels}` : ""}, ${d.peaks.length} peaks found</p>
+    <p class="gap">Model: ${STATE_LABEL[d.state] || "unknown"}, ${esc(d.why || "")}.</p>
+    <div class="actions gap" id="review">${reviewControls(d.review)}</div>
     <div class="two gap2">
       <div>
         ${d.has_image ? `<div class="imgwrap"><canvas id="cv"></canvas></div>
@@ -292,6 +310,7 @@ async function viewSpectrum(id) {
         ${d.notes ? `<p class="data muted gap">Reader note: ${esc(d.notes)}</p>` : ""}
       </div>
     </div>`;
+  bindReview(d.id);
   if (!d.has_image) return;
   const img = new Image(), cv = document.getElementById("cv");
   img.src = `/img/${encodeURIComponent(d.image)}`;
@@ -331,13 +350,85 @@ async function viewSpectrum(id) {
   onLeave(() => window.removeEventListener("resize", draw));
 }
 
+// ------------------------------------------------------------------ triage: every panel at once, virtualised
+const STATE_LABEL = { hit: "Hit", unsure: "Model unsure", no_signal: "No signal" };
+const STATE_INK = { hit: "#0C0C0C", unsure: "#8A8C8F", no_signal: "#D4D5D7" };
+const REVIEW_LABEL = { not_reviewed: "Not reviewed", confirmed: "Confirmed", rejected: "Rejected", unsure: "Marked unsure" };
+const T = JSON.parse(sessionStorage.getItem("triage") || "null") || { state: "all", layout: "all", format: "all", header: "all", review: "all" };
+function triageFilter(rows) {
+  return rows.filter((r) => (T.state === "all" || r.state === T.state) && (T.layout === "all" || r.layout === T.layout) &&
+    (T.format === "all" || r.format === T.format) && (T.header === "all" || r.header === T.header) && (T.review === "all" || r.review === T.review));
+}
+async function viewTriage() {
+  const [rows, run] = await Promise.all([api("/api/panels"), api("/api/run")]);
+  chrome({ example: run.example, here: "triage" });
+  if (!rows.length) { $view.innerHTML = `<h1>Triage</h1><p class="prose gap">No extracted files yet, so nothing to review. <a href="#/">Start a run</a>.</p>`; return; }
+  const count = (k, v) => rows.filter((r) => r[k] === v).length;
+  const opt = (k, vals, labels) => `<select data-k="${k}">${[["all", "any"], ...vals.map((v, i) => [v, labels ? labels[i] : v])].map(([v, l]) => `<option value="${v}" ${T[k] === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  const list = triageFilter(rows);
+  sessionStorage.setItem("order", JSON.stringify(list.map((r) => r.id)));
+  const reviewed = rows.filter((r) => r.review !== "not_reviewed").length;
+  $view.innerHTML = `<h1>Triage</h1>
+    <p class="gap"><span class="mono-num">${n(reviewed)}</span> of ${n(rows.length)} spectra reviewed.</p>
+    <p class="data gap">${["all", "hit", "unsure", "no_signal"].map((k) => k === T.state
+        ? `<strong>${k === "all" ? "All" : STATE_LABEL[k]} ${n(k === "all" ? rows.length : count("state", k))}</strong>`
+        : `<button class="link" data-state="${k}">${k === "all" ? "All" : STATE_LABEL[k]} ${n(k === "all" ? rows.length : count("state", k))}</button>`).join(", ")}</p>
+    <p class="data gap">Layout ${opt("layout", ["single", "stacked"])}, format ${opt("format", [...new Set(rows.map((r) => r.format))].sort())}, header ${opt("header", ["printed", "none"], ["printed", "not printed"])}, review ${opt("review", ["not_reviewed", "confirmed", "rejected"], ["not reviewed", "confirmed", "rejected"])}</p>
+    <p class="data muted gap">Hit: peaks read and named by a measured spectrum. Model unsure: named only from predicted fragments, not named, or the reader left a warning. No signal: no peaks read. Showing ${n(list.length)}.</p>
+    <div id="grid" class="gap2" style="position:relative"></div>`;
+  $view.querySelectorAll("[data-state]").forEach((b) => b.onclick = () => { T.state = b.dataset.state; sessionStorage.setItem("triage", JSON.stringify(T)); viewTriage(); });
+  $view.querySelectorAll("select[data-k]").forEach((sel) => sel.onchange = () => { T[sel.dataset.k] = sel.value; sessionStorage.setItem("triage", JSON.stringify(T)); viewTriage(); });
+
+  // virtual grid: fixed cells, only the rows near the viewport exist in the DOM
+  const grid = document.getElementById("grid"), CW = 168, CH = 92, GAP = 12;
+  let cols = 1, drawn = "";
+  const layout = () => {
+    cols = Math.max(1, Math.floor((grid.clientWidth + GAP) / (CW + GAP)));
+    grid.style.height = `${Math.ceil(list.length / cols) * (CH + GAP)}px`;
+    drawn = ""; paint();
+  };
+  const paint = () => {
+    const top = grid.getBoundingClientRect().top + window.scrollY;
+    const first = Math.max(0, Math.floor((window.scrollY - top) / (CH + GAP)) - 2);
+    const last = Math.min(Math.ceil(list.length / cols), Math.ceil((window.scrollY - top + window.innerHeight) / (CH + GAP)) + 2);
+    const key = `${first}:${last}:${cols}`;
+    if (key === drawn) return;
+    drawn = key;
+    const frag = document.createDocumentFragment();
+    for (let row = first; row < last; row++) for (let c = 0; c < cols; c++) {
+      const r = list[row * cols + c];
+      if (!r) break;
+      const a = document.createElement("a");
+      a.href = `#/spectrum/${encodeURIComponent(r.id)}`;
+      a.title = `${r.id}: ${STATE_LABEL[r.state]}, ${r.why}`;
+      a.style.cssText = `position:absolute;left:${c * (CW + GAP)}px;top:${row * (CH + GAP)}px;width:${CW}px;height:${CH}px;text-decoration:none`;
+      const cv = document.createElement("canvas");
+      cv.width = CW; cv.height = 64;
+      cv.style.cssText = `display:block;border-bottom:1px solid ${STATE_INK[r.state]};background:${r.state === "no_signal" ? "#EEEFF0" : "transparent"}`;
+      window.Plots.mini(cv.getContext("2d"), r.peaks, 0, 0, CW, 63, STATE_INK[r.state]);
+      const cap = document.createElement("div");
+      cap.className = "data";
+      cap.style.cssText = "display:flex;justify-content:space-between;padding-top:6px";
+      cap.innerHTML = `<span>${esc(r.id)}</span><span class="muted">${r.review === "not_reviewed" ? STATE_LABEL[r.state].toLowerCase() : REVIEW_LABEL[r.review].toLowerCase()}</span>`;
+      a.append(cv, cap);
+      frag.appendChild(a);
+    }
+    grid.replaceChildren(frag);
+  };
+  const onScroll = () => requestAnimationFrame(paint);
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", layout);
+  onLeave(() => { window.removeEventListener("scroll", onScroll); window.removeEventListener("resize", layout); });
+  layout();
+}
+
 // ------------------------------------------------------------------ router
 function route() {
   cleanup.forEach((f) => f()); cleanup = [];
   background(null);
   const [, rawPage, arg] = (location.hash || "#/").split("/");
   const page = (rawPage || "").split("?")[0];
-  ({ "": viewStart, run: viewRun, results: viewResults, spectrum: () => viewSpectrum(decodeURIComponent(arg || "")) }[page] || viewStart)();
+  ({ "": viewStart, run: viewRun, results: viewResults, triage: viewTriage, spectrum: () => viewSpectrum(decodeURIComponent(arg || "")) }[page] || viewStart)();
   window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", route);
