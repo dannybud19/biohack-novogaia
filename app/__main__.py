@@ -106,7 +106,9 @@ def list_runs() -> list[dict]:
         if not (p / "extracted").is_dir():
             continue
         kind = "synthetic" if p.name.endswith("-synthetic") else "example" if p.name.endswith("-example") else "real"
-        out.append({"name": p.name, "kind": kind, "images": sum(1 for _ in (p / "extracted").glob("*.json"))})
+        images = sum(1 for _ in (p / "extracted").glob("*.json"))
+        if images:                                   # a run that stopped before reading anything is not worth opening
+            out.append({"name": p.name, "kind": kind, "images": images})
     return out
 
 
