@@ -10,6 +10,7 @@ let cleanup = [];
 const onLeave = (f) => cleanup.push(f);
 
 function chrome({ example = false, here = "" } = {}) {
+  document.title = example ? "Example run, invented data. Spectra" : "Spectra";
   document.getElementById("banner").innerHTML = example
     ? `<div class="example-banner">Example run: invented data from the organisers' example set. <span>Nothing on these screens is a real result.</span></div>` : "";
   const links = [["", "Start"], ["run", "Run"], ["results", "Results"], ["triage", "Triage"]];
@@ -32,10 +33,10 @@ async function viewStart() {
     <div class="actions gap2">
       <button class="action" id="add">Add a folder of images</button>
       ${s.project.exists ? `<button class="link" id="project">Run on the project data, ${n(s.project.n)} images</button>` : ""}
-      <button class="link" id="example">Run the example, invented data</button>
+      ${s.example.n ? `<button class="link" id="example">Run the example, invented data</button>` : ""}
       ${s.last_run ? `<button class="link" id="last">Open the last run</button>` : ""}
     </div>
-    <p class="data muted gap" id="note">${s.tesseract ? "" : "Tesseract isn't installed on this account, so real runs stop at reading images. The example still runs."}</p>`;
+    <p class="data muted gap" id="note">${s.tesseract ? "" : `Tesseract isn't installed on this account, so real runs stop at reading images.${s.example.n ? " The example still runs." : ""}`}</p>`;
   const note = (t) => { document.getElementById("note").textContent = t; };
   const go = async (body) => {
     const r = await api("/api/source", body);
@@ -293,7 +294,7 @@ function provenanceNote(d) {
 async function viewSpectrum(id) {
   const [d, r] = await Promise.all([api(`/api/spectrum/${encodeURIComponent(id)}`), api("/api/run")]);
   chrome({ example: r.example, here: "results" });
-  if (d.error) { $view.innerHTML = `<p class="prose">Spectrum ${esc(id)} isn't in this run. <a href="#/results">Back to results</a></p>`; return; }
+  if (d.error) { $view.innerHTML = r.run_dir ? `<p class="prose">Spectrum ${esc(id)} isn't in this run. <a href="#/triage">See every spectrum in the run</a></p>` : `<p class="prose">No run is open. <a href="#/">Start a run</a> or open the last one.</p>`; return; }
   const hasBoxes = !!d.plot_box_px && d.peaks.some((p) => p.px);
   $view.innerHTML = `<p class="data muted"><a href="#/results">Results</a>, <a href="#/triage">Triage</a>, <a href="#/run?stage=read&id=${encodeURIComponent(d.id)}">as read during the run</a></p>
     <h1 class="gap">${esc(d.id)}</h1>

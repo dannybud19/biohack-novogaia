@@ -238,12 +238,12 @@ def view_lib2(sid: str | None) -> dict:
     if is_example():
         out["reason"] = "Example run. The example set ships with its answers, so no candidate screen ran."
         return out
-    cands = candidates()
-    if cands is None:
-        out["reason"] = f"Candidates file not found under {CFG['data']}/candidates/."
-        return out
     if not rows:
         out["reason"] = "No Library 2 results yet."
+        return out
+    cands = candidates()
+    if cands is None:
+        out["reason"] = f"Candidates file not found under {CFG['data']}/candidates/, so the mass window can't be redrawn."
         return out
     row = next((r for r in rows if r["spectrum_id"] == sid), rows[-1])
     key = (str(CFG["run_dir"]), row["spectrum_id"])
@@ -635,6 +635,8 @@ def run_real() -> None:
 
 
 def parse_mgf(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
     blocks, cur = [], None
     for line in path.read_text().splitlines():
         line = line.strip()
