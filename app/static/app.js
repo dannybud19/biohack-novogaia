@@ -27,39 +27,58 @@ const STATE_LABEL = { hit: "Hit", unsure: "Model unsure", no_signal: "No signal"
 const REVIEW_LABEL = { not_reviewed: "Not reviewed", confirmed: "Confirmed", rejected: "Rejected", unsure: "Unsure" };
 const SRC_DOT = { "Library 1": "d-l1", "Library 2": "d-l2", "Answer key": "d-key" };
 
-// ------------------------------------------------------------------ start
+// ------------------------------------------------------------------ start: three hero options, all drawn from the invented example set
+const HERO_MODES = [["fragments", "Fragments"], ["molecule", "3D molecule"], ["readout", "Readout"]];
 async function viewStart() {
-  const s = await api("/api/state");
+  const [s, mols] = await Promise.all([api("/api/state"), api("/api/hero")]);
   if (s.run_state === "running") { location.hash = "#/run"; return; }
   chrome({ here: "" });
+  let mode = (location.hash.match(/hero=(fragments|molecule|readout)/) || [])[1] || localStorage.getItem("hero") || "fragments";
   $view.innerHTML = `
-    <section class="hero"><div>
-      <canvas id="dots" aria-label="Dots forming an orb, a spectrum and a molecule. Click to switch."></canvas>
-      <div class="shapes">${[["sphere", "Extract"], ["spectrum", "Spectrum"], ["molecule", "Molecule"]].map(([k, l]) => `<button class="chip" data-shape="${k}"><span class="dot" style="background:var(--ash)"></span>${l}</button>`).join('<span class="arrow">→</span>')}</div>
-      <h1 class="display">Turn pictures of spectra<br>into molecules</h1>
-      <p class="lede" style="margin-left:auto;margin-right:auto">Read every peak, match two libraries, find the binder.</p>
-      <div class="actions">
-        <button class="btn fill lg" id="add">Add images</button>
-        ${s.project.exists ? `<button class="btn lg" id="project">Project data, ${n(s.project.n)} images</button>` : ""}
-        ${s.example.n ? `<button class="btn ghost lg" id="example">Try the example</button>` : ""}
+    <section class="hero2">
+      <div class="row between"><div class="row" id="modes">${HERO_MODES.map(([k, l]) => `<button class="chip" data-mode="${k}">${l}</button>`).join("")}</div>
+        <span class="tiny" id="caption"></span></div>
+      <div id="stage" class="hero-stage"></div>
+      <div class="hero-copy">
+        <h1 class="display">Turn pictures of spectra<br>into molecules</h1>
+        <p class="lede">Read every peak, match two libraries, find the binder.</p>
+        <div class="row sp24">
+          <button class="btn fill lg" id="add">Add images</button>
+          ${s.project.exists ? `<button class="btn lg" id="project">Project data, ${n(s.project.n)} images</button>` : ""}
+          ${s.example.n ? `<button class="btn ghost lg" id="example">Try the example</button>` : ""}
+        </div>
+        <p class="tiny sp16" id="note">Runs on this machine${s.last_run ? `, <a href="#" id="last">open the last run</a>` : ""}${s.tesseract ? "" : `. Tesseract isn't installed, so real runs stop at reading`}</p>
       </div>
-      <p class="tiny sp16" id="note">Runs on this machine${s.last_run ? `, <a href="#" id="last">open the last run</a>` : ""}${s.tesseract ? "" : `. Tesseract isn't installed, so real runs stop at reading`}</p>
-    </div></section>`;
-  const canvas = document.getElementById("dots");
-  const dots = window.Dots(canvas, { width: Math.min(960, window.innerWidth - 40), height: 380, points: 3600 });
-  const ORDER = ["sphere", "spectrum", "molecule"];
-  let idx = 0, paused = 0;
-  const show = (k) => {
-    idx = ORDER.indexOf(k); dots.shape(k);
-    document.querySelectorAll("[data-shape]").forEach((b) => b.classList.toggle("on", b.dataset.shape === k));
+    </section>`;
+  let i = 0, timer = 0, live = null;
+  const stage = document.getElementById("stage");
+  const draw = () => {
+    if (live) { window.Mol3D.dispose(live); live = null; }
+    document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
+    if (!mols.length) { stage.innerHTML = `<div class="empty-plot">Example set not found</div>`; return; }
+    const m = mols[i % mols.length];
+    document.getElementById("caption").textContent = `Example ${m.id}, ${m.formula}, invented data`;
+    stage.classList.remove("in"); void stage.offsetWidth;
+    if (mode === "fragments") {
+      stage.innerHTML = `<div class="hero-split"><div>${window.Plots.molecule2d(m, { width: 440, height: 340 })}</div>
+        <div>${fragments(m.peaks, m.predicted, m.matched, { width: 620, height: 300, plain: true })}
+          <div class="legend sp8"><span><i style="background:var(--ink)"></i>Observed peak</span><span><i style="background:var(--ember)"></i>Predicted fragment</span><span><span class="dot d-l2"></span>Explained, ${m.matched.length} of ${m.peaks.length}</span></div></div></div>`;
+    } else if (mode === "molecule") {
+      stage.innerHTML = `<div class="hero-split"><div class="mol-big" id="molbig"></div><div>${spectrum(m.peaks, { width: 620, height: 300 })}
+        <div class="legend sp8"><span><i style="background:var(--ink)"></i>Example spectrum, ${esc(m.adduct)}</span></div></div></div>`;
+      if (m.sdf) live = window.Mol3D.molecule(document.getElementById("molbig"), m.sdf, { scale: 1.1 });
+    } else {
+      stage.innerHTML = `<div class="readout"><div class="readout-head"><span class="big mono" style="font-family:var(--display)">${esc(m.formula)}</span>
+        <div class="readout-mol">${window.Plots.molecule2d(m, { width: 240, height: 170 })}</div></div>
+        ${fragments(m.peaks, m.predicted, m.matched, { width: 1100, height: 280, plain: true })}</div>`;
+    }
+    stage.classList.add("in");
   };
-  const pinned = (location.hash.match(/shape=(sphere|spectrum|molecule)/) || [])[1];
-  show(pinned || "sphere");
-  if (pinned) paused = Infinity;
-  const cycle = setInterval(() => { if (Date.now() > paused) show(ORDER[(idx + 1) % 3]); }, 4200);
-  document.querySelectorAll("[data-shape]").forEach((b) => (b.onclick = () => { paused = Date.now() + 12000; show(b.dataset.shape); }));
-  canvas.onclick = () => { paused = Date.now() + 12000; show(ORDER[(idx + 1) % 3]); };
-  onLeave(() => { clearInterval(cycle); dots.destroy(); });
+  const next = () => { i++; draw(); };
+  draw();
+  timer = setInterval(next, 7000);
+  document.querySelectorAll("[data-mode]").forEach((b) => (b.onclick = () => { mode = b.dataset.mode; localStorage.setItem("hero", mode); clearInterval(timer); draw(); timer = setInterval(next, 7000); }));
+  onLeave(() => { clearInterval(timer); if (live) window.Mol3D.dispose(live); });
 
   const note = (t) => (document.getElementById("note").textContent = t);
   const go = async (body) => {
@@ -76,9 +95,9 @@ async function viewStart() {
     if (!files.length) return note("That folder has no PNG or JPG images.");
     const batch = new Date().toISOString().replace(/\D/g, "").slice(0, 14), btn = document.getElementById("add");
     btn.disabled = true;
-    for (let i = 0; i < files.length; i++) {
-      btn.textContent = `Adding ${i + 1} of ${files.length}`;
-      await fetch(`/api/upload?batch=${batch}&name=${encodeURIComponent(files[i].name)}`, { method: "POST", body: files[i] });
+    for (let k = 0; k < files.length; k++) {
+      btn.textContent = `Adding ${k + 1} of ${files.length}`;
+      await fetch(`/api/upload?batch=${batch}&name=${encodeURIComponent(files[k].name)}`, { method: "POST", body: files[k] });
     }
     go({ kind: "upload", batch });
   };
@@ -208,7 +227,7 @@ async function viewResults() {
 
     <div class="row between sp64"><h2 class="heading">Binders</h2><span class="small">Drag a protein to turn it</span></div>
     <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
-      <button class="pcard" data-t="${t.id}"><canvas id="pc${i}"></canvas><div class="pn">Protein ${t.id.replace("target_", "")}</div>
+      <button class="pcard" data-t="${t.id}"><div class="pview" id="pc${i}"></div><div class="pn">Protein ${t.id.replace("target_", "")}</div>
         ${t.picks.length ? t.picks.map((p) => { const m = r.molecules.find((x) => x.id === p.spectrum_id); const c = m && m.candidates[0];
           return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b><span class="f">${c ? esc(c.formula) : ""}</span></div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
       </button>`).join("")}</div>
@@ -226,19 +245,16 @@ async function viewResults() {
     <div class="grid3 sp24">${r.checks.map((c) => `<div class="card"><div class="row"><span class="dot" style="background:var(--${c.ok ? "good" : "neutral"})"></span><span class="mono">${esc(c.name)}</span></div><div class="small sp8">${esc(c.detail)}</div></div>`).join("")}</div>
     <p class="tiny sp16">Rebuilt by the pipeline, never edited here. This run is in ${esc(r.run_dir)}/</p>`;
 
-  // 3D protein thumbnails
+  // 3D protein thumbnails: cartoon, pocket in violet
   const views = [];
   r.binding.targets.forEach(async (t, i) => {
-    const d = await api(`/api/protein/${t.id}`);
-    const cv = document.getElementById(`pc${i}`);
-    if (!cv) return;
-    if (d.error) { cv.replaceWith(Object.assign(document.createElement("div"), { className: "empty-plot", textContent: "No structure file" })); return; }
-    const v = window.Viz3D(cv, { width: 240, height: 200, stride: 3, spin: 0.3 });
-    v.protein(d);
-    views.push(v);
+    const d = await api(`/api/protein/${t.id}`), el = document.getElementById(`pc${i}`);
+    if (!el) return;
+    if (d.error) { el.innerHTML = `<div class="empty-plot">No structure file</div>`; return; }
+    views.push(await window.Mol3D.protein(el, d, { compact: true }));
   });
-  onLeave(() => views.forEach((v) => v.destroy()));
-  $view.querySelectorAll(".pcard").forEach((b) => (b.onclick = (ev) => { if (ev.target.tagName !== "CANVAS") openProtein(r, b.dataset.t); }));
+  onLeave(() => views.forEach((v) => window.Mol3D.dispose(v)));
+  $view.querySelectorAll(".pcard").forEach((b) => (b.onclick = (ev) => { if (!ev.target.closest(".pview")) openProtein(r, b.dataset.t); }));
   const deep = decodeURIComponent((location.hash.match(/protein=([^&]+)/) || [])[1] || "");
   openProtein(r, deep || (r.binding.targets.find((t) => t.picks.length) || r.binding.targets[0]).id, decodeURIComponent((location.hash.match(/[?&]id=([^&]+)/) || [])[1] || ""));
 }
@@ -254,26 +270,25 @@ function styleBars(styles) {
 // the big viewer: one protein, its pocket, and the evidence for one pick
 let viewerViews = [];
 async function openProtein(r, target, pickId) {
-  viewerViews.forEach((v) => v.destroy()); viewerViews = [];
+  viewerViews.forEach((v) => window.Mol3D.dispose(v)); viewerViews = [];
   document.querySelectorAll(".pcard").forEach((b) => b.classList.toggle("on", b.dataset.t === target));
   const t = r.binding.targets.find((x) => x.id === target);
   const sid = pickId || (t.picks[0] && t.picks[0].spectrum_id);
   const box = document.getElementById("viewer");
   box.innerHTML = `<div class="card white" style="padding:0;overflow:hidden"><div class="grid2" style="gap:0">
       <div style="background:var(--taupe);padding:20px"><div class="row between"><span class="title">Protein ${target.replace("target_", "")}</span><span class="small" id="pmeta"></span></div>
-        <canvas id="big3d"></canvas>
-        <div class="legend"><span><span class="dot" style="background:var(--graphite)"></span>Protein atoms</span><span><span class="dot d-l1"></span>Binding pocket</span><span id="poseleg"></span></div></div>
+        <div class="big3d" id="big3d"></div>
+        <div class="legend"><span><i style="background:#2b2724;height:4px"></i>Helix</span><span><i style="background:#6f6860;height:4px"></i>Sheet</span><span><i style="background:#bdb5ab;height:4px"></i>Loop</span><span><i style="background:var(--violet);height:4px"></i>Pocket residues</span><span id="poseleg"></span></div></div>
       <div style="padding:24px" id="ev">${t.picks.length ? `<div class="row">${t.picks.map((p) => `<button class="chip ${p.spectrum_id === sid ? "on" : ""}" data-pick="${esc(p.spectrum_id)}">#${esc(p.rank)} ${esc(p.spectrum_id)}</button>`).join("")}</div><div id="evbody" class="sp24"></div>`
         : `<div class="empty-plot">No binder guess for this protein yet</div>`}</div>
     </div></div>`;
   const d = await api(`/api/protein/${target}`);
-  const cv = document.getElementById("big3d");
-  if (d.error) cv.replaceWith(Object.assign(document.createElement("div"), { className: "empty-plot", textContent: d.error }));
+  const el = document.getElementById("big3d");
+  if (d.error) el.innerHTML = `<div class="empty-plot">${esc(d.error)}</div>`;
   else {
-    const v = window.Viz3D(cv, { width: 600, height: 460, stride: 1, spin: 0.22 });
-    v.protein(d); viewerViews.push(v);
-    document.getElementById("pmeta").textContent = `${n(d.n_atoms)} atoms, ${n(d.n_residues)} residues`;
-    document.getElementById("poseleg").innerHTML = d.pose ? `<span class="dot d-l2"></span>Docked binder` : `<span class="tiny">No docked pose yet</span>`;
+    viewerViews.push(await window.Mol3D.protein(el, d));
+    document.getElementById("pmeta").textContent = `${n(d.n_residues)} residues, ${d.pocket_residues.length} in the pocket`;
+    document.getElementById("poseleg").innerHTML = d.pose ? `<span><span class="dot d-l2"></span>Docked binder</span>` : `<span class="tiny">No docked pose yet</span>`;
   }
   box.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => openProtein(r, target, b.dataset.pick)));
   if (sid) showEvidence(target, sid);
@@ -299,13 +314,12 @@ async function showEvidence(target, sid) {
     ${m && m.source === "Library 2" ? `<div class="warn"><span class="dot d-l2" style="margin-top:5px"></span><span><b>Weaker evidence.</b> Named from predicted fragments, not a measured spectrum.</span></div>` : ""}
     <div class="row between sp16"><div><div class="title mono">${m ? esc(m.formula) : "Not named"}</div><div class="small sp8">${m ? `<span class="src"><span class="dot ${SRC_DOT[m.source]}"></span>${esc(m.source)}</span>` : ""}</div></div>
       <a class="btn sm" href="#/spectrum/${encodeURIComponent(sid)}">Spectrum ${esc(sid)}</a></div>
-    ${m ? `<div class="row sp16" style="align-items:flex-start;gap:16px;flex-wrap:nowrap"><canvas id="lig3d"></canvas><div class="facts" style="flex:1">${fact}<span class="k">Docking</span><span>${e.docking ? `<span class="mono">${e.docking.score}</span>` : `<span class="tiny">no docking yet</span>`}</span></div></div>` : ""}
+    ${m ? `<div class="row sp16" style="align-items:flex-start;gap:16px;flex-wrap:nowrap"><div class="lig3d" id="lig3d"></div><div class="facts" style="flex:1">${fact}<span class="k">Docking</span><span>${e.docking ? `<span class="mono">${e.docking.score}</span>` : `<span class="tiny">no docking yet</span>`}</span></div></div>` : ""}
     ${chart ? `<div class="sp16">${chart}</div>` : ""}
     <details class="sp16"><summary>What we don't know (${e.unknown.length})</summary><ul class="unknowns sp16">${e.unknown.map((u) => `<li>${esc(u)}</li>`).join("")}</ul></details>`;
   if (m) {
-    const lig = await api(`/api/ligand3d?smiles=${encodeURIComponent(m.smiles)}`);
-    const cv = document.getElementById("lig3d");
-    if (cv && !lig.error) { const v = window.Viz3D(cv, { width: 220, height: 170, spin: 0.5 }); v.ligand(lig); viewerViews.push(v); }
+    const res = await fetch(`/api/ligand.sdf?smiles=${encodeURIComponent(m.smiles)}`), el = document.getElementById("lig3d");
+    if (el && res.ok) viewerViews.push(window.Mol3D.molecule(el, await res.text()));
   }
 }
 
@@ -395,7 +409,7 @@ async function viewSpectrum(id) {
       </div>
       <div style="display:grid;gap:16px">
         <div class="card"><div class="row" id="review">${reviewControls(d.review)}</div></div>
-        ${mol ? `<div class="card"><div class="row between"><span class="title mono">${esc(mol.candidates[0].formula)}</span><span class="src"><span class="dot ${SRC_DOT[mol.candidates[0].source]}"></span>${esc(mol.candidates[0].source)}</span></div><canvas id="lig3d" class="sp16"></canvas></div>` : ""}
+        ${mol ? `<div class="card"><div class="row between"><span class="title mono">${esc(mol.candidates[0].formula)}</span><span class="src"><span class="dot ${SRC_DOT[mol.candidates[0].source]}"></span>${esc(mol.candidates[0].source)}</span></div><div class="lig3d wide sp16" id="lig3d"></div></div>` : ""}
         <div class="card"><div class="row between"><span class="title">Peaks</span><span class="small">${d.peaks.length}</span></div>
           <p class="tiny sp8">${c ? `1 pixel = ${c.mz_per_px.toFixed(3)} m/z, axis ${c.axis_from.toFixed(0)} to ${c.axis_to == null ? "?" : c.axis_to.toFixed(0)}. ` : ""}${d.sources_recorded ? "" : "Label or bar not recorded yet, so errors are the bar bound."}</p>
           <div class="scroll sp8"><table class="peaks"><thead><tr><th>m/z</th><th>from</th><th>±</th><th>int</th></tr></thead><tbody>
@@ -406,11 +420,11 @@ async function viewSpectrum(id) {
   const box = document.getElementById("review");
   box.onclick = async (ev) => { const b = ev.target.closest("[data-review]"); if (!b) return; await api("/api/review", { id: d.id, status: b.dataset.review }); box.innerHTML = reviewControls(b.dataset.review); };
   const views = [];
-  if (mol) api(`/api/ligand3d?smiles=${encodeURIComponent(mol.candidates[0].smiles)}`).then((lig) => {
-    const cv = document.getElementById("lig3d");
-    if (cv && !lig.error) { const v = window.Viz3D(cv, { width: 330, height: 200, spin: 0.5 }); v.ligand(lig); views.push(v); }
+  if (mol) fetch(`/api/ligand.sdf?smiles=${encodeURIComponent(mol.candidates[0].smiles)}`).then(async (res) => {
+    const el = document.getElementById("lig3d");
+    if (el && res.ok) views.push(window.Mol3D.molecule(el, await res.text()));
   });
-  onLeave(() => views.forEach((v) => v.destroy()));
+  onLeave(() => views.forEach((v) => window.Mol3D.dispose(v)));
   const keys = async (ev) => {
     if (ev.target.closest("input:not([type=checkbox]), select, textarea")) return;
     const k = ev.key.toLowerCase();
@@ -462,7 +476,7 @@ async function viewSpectrum(id) {
 // ------------------------------------------------------------------ router
 function route() {
   cleanup.forEach((f) => f()); cleanup = [];
-  viewerViews.forEach((v) => v.destroy()); viewerViews = [];
+  viewerViews.forEach((v) => window.Mol3D.dispose(v)); viewerViews = [];
   const [, rawPage, arg] = (location.hash || "#/").split("/");
   const page = (rawPage || "").split("?")[0];
   ({ "": viewStart, run: viewRun, results: viewResults, triage: viewTriage, spectrum: () => viewSpectrum(decodeURIComponent((arg || "").split("?")[0])) }[page] || viewStart)();

@@ -60,7 +60,7 @@
     return s + `</svg>`;
   }
 
-  function fragments(observed, predicted, matchedMz, { width = 760, height = 280 } = {}) {
+  function fragments(observed, predicted, matchedMz, { width = 760, height = 280, plain = false } = {}) {
     const padL = 34, padR = 12, mid = height * 0.6, half = mid - 26;
     const all = [...observed.map((p) => p[0]), ...predicted];
     if (!all.length) return `<div class="empty-plot">Nothing to draw</div>`;
@@ -69,9 +69,38 @@
     let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="Observed peaks above, predicted fragments below">`;
     s += `<text x="${padL}" y="14" class="cap">Observed</text><text x="${padL}" y="${height - 30}" class="cap">Predicted fragments</text>`;
     s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="#d8d3cd"/>`;
-    observed.forEach(([mz, it], i) => (s += stick(sc.X(mz).toFixed(1), mid, mid - it * half, hit.has(mz.toFixed(4)) ? INK : ASH, 2, i * 25, `observed m/z ${mz.toFixed(4)}`)));
+    observed.forEach(([mz, it], i) => {
+      const explained = hit.has(mz.toFixed(4)), x = sc.X(mz).toFixed(1);
+      s += stick(x, mid, mid - it * half, plain || explained ? INK : ASH, 2, i * 25, `observed m/z ${mz.toFixed(4)}${explained ? ", explained by a predicted fragment" : ""}`);
+      if (plain && explained) s += `<circle cx="${x}" cy="${(mid - it * half).toFixed(1)}" r="0" data-r="4.5" data-delay="${700 + i * 25}" fill="${EMBER}" stroke="#fdfcfc" stroke-width="2"/>`;
+    });
     predicted.forEach((mz, k) => (s += stick(sc.X(mz).toFixed(1), mid + 6, mid + 34, EMBER, 1.5, 300 + k * 12, `predicted m/z ${mz.toFixed(4)}`)));
     return s + ticks(sc, height - 6) + `</svg>`;
+  }
+
+  // 2D skeletal formula from RDKit layout coordinates; bonds draw themselves in, heteroatoms labelled
+  function molecule2d(m, { width = 420, height = 340, delay = 0 } = {}) {
+    const xs = m.atoms.map((a) => a[0]), ys = m.atoms.map((a) => a[1]);
+    const minx = Math.min(...xs), maxx = Math.max(...xs), miny = Math.min(...ys), maxy = Math.max(...ys);
+    const k = Math.min((width - 60) / Math.max(1, maxx - minx), (height - 60) / Math.max(1, maxy - miny), 46);
+    const X = (x) => width / 2 + (x - (minx + maxx) / 2) * k, Y = (y) => height / 2 - (y - (miny + maxy) / 2) * k;
+    const label = (i) => m.atoms[i][2] !== "C";
+    const COL = { N: VIOLET, O: EMBER, S: "#f2a600" };
+    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="Structure of ${esc(m.formula)}">`;
+    m.bonds.forEach(([a, b, order], i) => {
+      let x1 = X(m.atoms[a][0]), y1 = Y(m.atoms[a][1]), x2 = X(m.atoms[b][0]), y2 = Y(m.atoms[b][1]);
+      const len = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / len, uy = (y2 - y1) / len;
+      if (label(a)) { x1 += ux * 11; y1 += uy * 11; }          // stop short of a label
+      if (label(b)) { x2 -= ux * 11; y2 -= uy * 11; }
+      const offs = order === 2 ? [-3, 3] : order === 3 ? [-4.5, 0, 4.5] : [0];
+      offs.forEach((o) => {
+        s += `<line x1="${(x1 - uy * o).toFixed(1)}" y1="${(y1 + ux * o).toFixed(1)}" x2="${(x2 - uy * o).toFixed(1)}" y2="${(y2 + ux * o).toFixed(1)}" stroke="${INK}" stroke-width="2" stroke-linecap="round" data-dash data-delay="${delay + i * 55}"/>`;
+      });
+    });
+    m.atoms.forEach(([x, y, el], i) => {
+      if (label(i)) s += `<text x="${X(x).toFixed(1)}" y="${(Y(y) + 6).toFixed(1)}" text-anchor="middle" class="atom" fill="${COL[el] || GRAPHITE}" data-fade data-delay="${delay + m.bonds.length * 55}">${esc(el)}</text>`;
+    });
+    return s + `</svg>`;
   }
 
   // tiny spectrum for the triage grid
@@ -100,12 +129,18 @@
     root.querySelectorAll("[data-w]:not([data-done])").forEach((el) => items.push({ el, kind: "w", from: 0, to: +el.dataset.w, d: 900 }));
     root.querySelectorAll("[data-count]:not([data-done])").forEach((el) => items.push({ el, kind: "count", from: 0, to: +el.dataset.count, d: 1100, dp: +(el.dataset.dp || 0) }));
     root.querySelectorAll("[data-fade]:not([data-done])").forEach((el) => { el.style.opacity = 0; items.push({ el, kind: "fade", from: 0, to: 1, d: 400 }); });
+    root.querySelectorAll("[data-dash]:not([data-done])").forEach((el) => {
+      const L = el.getTotalLength ? el.getTotalLength() : 0;
+      el.style.strokeDasharray = L; el.style.strokeDashoffset = L;
+      items.push({ el, kind: "dash", from: L, to: 0, d: 420 });
+    });
     items.forEach((it) => it.el.setAttribute("data-done", ""));
     const set = (it, v) => {
       if (it.kind === "y2") it.el.setAttribute("y2", v.toFixed(1));
       else if (it.kind === "r") it.el.setAttribute("r", v.toFixed(2));
       else if (it.kind === "w") it.el.style.width = `${v}%`;
       else if (it.kind === "fade") it.el.style.opacity = v;
+      else if (it.kind === "dash") it.el.style.strokeDashoffset = v;
       else it.el.textContent = v.toLocaleString("en-GB", { minimumFractionDigits: it.dp, maximumFractionDigits: it.dp });
     };
     if (reduce) { items.forEach((it) => set(it, it.to)); return; }
@@ -122,5 +157,5 @@
     requestAnimationFrame(step);
   }
 
-  window.Plots = { spectrum, mirror, fragments, mini, animate, esc };
+  window.Plots = { spectrum, mirror, fragments, molecule2d, mini, animate, esc };
 })();

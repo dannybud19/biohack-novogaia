@@ -81,6 +81,22 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 .shapes { display: flex; gap: 6px; justify-content: center; align-items: center; margin: 4px 0 28px; }
 .shapes .arrow { color: var(--ash); font-size: 12px; }
 
+/* hero, three options */
+.hero2 { padding-top: 12px; }
+.hero-stage { margin-top: 18px; min-height: 360px; }
+.hero-split { display: grid; grid-template-columns: 440px 1fr; gap: 40px; align-items: center; }
+.mol-big { position: relative; width: 440px; height: 340px; }
+.readout-head { display: flex; justify-content: space-between; align-items: flex-end; }
+.readout-mol { width: 240px; }
+.hero-copy { margin-top: 36px; padding-top: 36px; border-top: 1px solid var(--line); }
+.plot .atom { font: 600 17px var(--sans); }
+
+/* 3D viewers */
+.pview { position: relative; width: 100%; height: 190px; }
+.big3d { position: relative; width: 100%; height: 470px; }
+.lig3d { position: relative; width: 220px; height: 170px; flex: none; }
+.lig3d.wide { width: 100%; height: 220px; }
+
 /* stepper */
 .stepper { display: flex; gap: 6px; justify-content: center; flex-wrap: wrap; }
 .step { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 15px; border-radius: 9999px; border: 1px solid var(--line); background: var(--eggshell); font-size: 13px; color: var(--ash); text-decoration: none; }

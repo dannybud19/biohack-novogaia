@@ -421,7 +421,7 @@ def protein(target: str) -> dict | None:
     if not path.exists():
         return None
     pocket = pockets().get(target)
-    atoms, residues, chains = [], set(), set()
+    atoms, residues, chains, pocket_res = [], set(), set(), set()
     for line in path.read_text().splitlines():
         if not line.startswith("ATOM"):
             continue
@@ -436,9 +436,75 @@ def protein(target: str) -> dict | None:
         atoms.append([round(x, 2), round(y, 2), round(z, 2), ELEMENTS.get(el, 4), inside])
         residues.add((line[21], line[22:27]))
         chains.add(line[21])
+        if inside:
+            pocket_res.add((line[21].strip(), int(line[22:26])))
     MEMO[key] = {"target": target, "atoms": atoms, "pocket": pocket, "n_atoms": len(atoms),
-                 "n_residues": len(residues), "n_chains": len(chains)}
+                 "n_residues": len(residues), "n_chains": len(chains),
+                 "pocket_residues": sorted([c, r] for c, r in pocket_res)}
     return MEMO[key]
+
+
+def protein_pdb(target: str) -> str | None:
+    """Protein atom records only, for the cartoon view. Waters and bound molecules left out."""
+    path = CFG["data"] / "proteins" / f"{target}.pdb"
+    if not path.exists():
+        return None
+    keep = ("HELIX", "SHEET", "ATOM", "TER")       # helix and sheet records drive the cartoon
+    return "\n".join(l for l in path.read_text().splitlines() if l.startswith(keep)) + "\nEND\n"
+
+
+def ligand_sdf(smiles: str) -> str | None:
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import AllChem
+    RDLogger.DisableLog("rdApp.*")
+    mol = Chem.MolFromSmiles(smiles or "")
+    if mol is None or not mol.GetNumAtoms():
+        return None
+    mol = Chem.AddHs(mol)
+    if AllChem.EmbedMolecule(mol, randomSeed=7) != 0:
+        return None
+    AllChem.MMFFOptimizeMolecule(mol)
+    return Chem.MolToMolBlock(Chem.RemoveHs(mol))
+
+
+def hero() -> list[dict]:
+    """The start screen's material: the organisers' invented example molecules, their real example
+    peak lists, 2D layouts, and fragments predicted by biohack.library2. Safe to show anywhere."""
+    if "hero" in MEMO:
+        return MEMO["hero"]
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import AllChem
+    from rdkit.Chem.rdMolDescriptors import CalcMolFormula
+    RDLogger.DisableLog("rdApp.*")
+    try:
+        from biohack.library2 import ADDUCTS, FRAGMENT_RULE_VERSION, _fragments, _match_fragments
+    except ImportError:
+        _fragments = None
+    blocks = {b["id"]: b for b in parse_mgf(EXAMPLE / "spectra.mgf")}
+    out = []
+    for r in read_csv(EXAMPLE / "structures.csv"):
+        b, mol = blocks.get(r["spectrum_id"]), Chem.MolFromSmiles(r.get("smiles") or "")
+        if not b or mol is None or not mol.GetNumAtoms() or not b["peaks"]:
+            continue
+        Chem.Kekulize(mol, clearAromaticFlags=True)        # draw aromatic rings as alternating bonds
+        AllChem.Compute2DCoords(mol)
+        conf = mol.GetConformer()
+        top = max(p[1] for p in b["peaks"]) or 1
+        peaks = [[p[0], p[1] / top] for p in b["peaks"]]
+        predicted, matched = [], []
+        adduct = b["header"].get("ADDUCT", "[M+H]+").replace(" ", "")
+        if _fragments and adduct in ADDUCTS:
+            try:
+                predicted = sorted({round(f["mz"], 4) for f in _fragments(Chem.MolToSmiles(mol), adduct, FRAGMENT_RULE_VERSION)["peaks"]})
+                matched = _match_fragments(peaks, predicted, 0.02)["matched_mz"]
+            except Exception:
+                predicted, matched = [], []
+        out.append({"id": r["spectrum_id"], "smiles": r["smiles"], "formula": CalcMolFormula(mol), "adduct": adduct,
+                    "atoms": [[round(conf.GetAtomPosition(i).x, 3), round(conf.GetAtomPosition(i).y, 3), a.GetSymbol()] for i, a in enumerate(mol.GetAtoms())],
+                    "bonds": [[bd.GetBeginAtomIdx(), bd.GetEndAtomIdx(), int(bd.GetBondTypeAsDouble())] for bd in mol.GetBonds()],
+                    "peaks": peaks, "predicted": predicted, "matched": matched, "sdf": ligand_sdf(r["smiles"])})
+    MEMO["hero"] = out
+    return out
 
 
 def mol3d(mol) -> dict:
@@ -455,7 +521,7 @@ def ligand3d(smiles: str) -> dict | None:
     from rdkit.Chem import AllChem
     RDLogger.DisableLog("rdApp.*")
     mol = Chem.MolFromSmiles(smiles or "")
-    if mol is None:
+    if mol is None or not mol.GetNumAtoms():
         return None
     mol = Chem.AddHs(mol)
     if AllChem.EmbedMolecule(mol, randomSeed=7) != 0:
@@ -887,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send((STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
         if path.startswith("/static/"):
             f = (STATIC / path[len("/static/"):]).resolve()
-            if f.parent == STATIC.resolve() and f.exists():
+            if STATIC.resolve() in f.parents and f.is_file():
                 ctype = {".js": "text/javascript", ".css": "text/css"}.get(f.suffix, "application/octet-stream")
                 return self._send(f.read_bytes(), ctype + "; charset=utf-8")
         if path.startswith("/img/"):
@@ -922,6 +988,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(d) if d else self._json({"error": "not found"}, 404)
         if path == "/api/panels":
             return self._json(panel_index())
+        if path.startswith("/api/protein/") and path.endswith(".pdb"):
+            text = protein_pdb(Path(path).stem)
+            return self._send(text.encode(), "text/plain; charset=utf-8") if text else self._send(b"", "text/plain", 404)
+        if path.startswith("/api/pose/") and path.endswith(".sdf"):
+            f = CFG["submission"] / "poses" / Path(path).name
+            return self._send(f.read_bytes(), "text/plain") if f.exists() else self._send(b"", "text/plain", 404)
+        if path == "/api/ligand.sdf":
+            text = ligand_sdf(arg("smiles") or "")
+            return self._send(text.encode(), "text/plain") if text else self._send(b"", "text/plain", 404)
+        if path == "/api/hero":
+            return self._json(hero())
         if path.startswith("/api/protein/"):
             t = path.rsplit("/", 1)[1]
             d = protein(t)
