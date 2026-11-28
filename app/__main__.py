@@ -1,14 +1,15 @@
-"""Spectra: turn pictures of spectra into molecules. A local UI over the team pipeline.
+"""Spectra: a local window onto the team pipeline.
 
-    uv run python -m biohack.app                 # open the app
-    uv run python -m biohack.app --port 8765 --no-browser
+    uv run python -m app                          # open the app
+    uv run python -m app --data PATH --port 8765 --no-browser
 
-Flow: add images -> read images -> match Library 1 -> match Library 2 -> results.
-Each run writes to outputs/runs/<time>/ (gitignored). Standard library only;
-binds to 127.0.0.1, so nothing leaves the machine.
+Flow: add images, read them, match Library 1, match Library 2, results.
+Each run writes to outputs/runs/<time>/ (gitignored). Standard library plus the
+project's own dependencies; binds to 127.0.0.1 and makes no network calls.
 
-"Try the example" replays the organisers' invented example set
-(submission_files/example_submission_files), which is safe to show in the video.
+Nothing here edits pipeline output. Team code under src/biohack/ is imported
+read-only (matching and fragment functions) so the app shows the same numbers
+the pipeline produces.
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import argparse
 import csv
 import importlib.util
 import json
+import pickle
 import re
 import shutil
 import subprocess
@@ -31,17 +33,20 @@ STATIC = Path(__file__).parent / "static"
 IMAGE_EXT = {".png", ".jpg", ".jpeg"}
 HEADER_ORDER = ("PEPMASS", "CHARGE", "IONMODE", "ADDUCT", "COLLISION_ENERGY",
                 "INSTRUMENT_TYPE", "FORMULA")
-STATUSES = ("not_reviewed", "confirmed", "look_again", "rejected")
+REVIEW_STATES = ("not_reviewed", "confirmed", "unsure", "rejected")
 TITLE_RE = re.compile(r"^\d{4}[a-c]?$")
 EXAMPLE = Path("submission_files/example_submission_files")
-PROJECT_IMAGES = Path("data/spectra_images")
 RUNS = Path("outputs/runs")
 UPLOADS = Path("outputs/uploads")
+L1_TOL = 0.07          # biohack.match default fragment tolerance
+L2_PPM_LADDER = (1000, 300, 100, 30, 10)   # narrowing steps; 10 ppm is library2's default
 
 CFG = {
-    "source": "none",                 # project | example | upload | path
-    "images": None,                   # Path
-    "run_dir": None,                  # Path of the run being shown
+    "data": Path("data"),
+    "cache": Path("cache/library_fast.pkl"),
+    "source": "none",                 # project | example | upload
+    "images": None,
+    "run_dir": None,
     "submission": Path("submission_files"),
     "review": Path("outputs/review"),
 }
@@ -50,11 +55,16 @@ STAGES = [
     {"key": "lib1", "name": "Matching Library 1", "unit": "spectra"},
     {"key": "lib2", "name": "Matching Library 2", "unit": "spectra"},
 ]
-RUN = {"state": "idle", "stage": -1, "stages": [], "log": [], "error": "", "demo": False, "started": 0.0}
+RUN = {"state": "idle", "stage": -1, "stages": [], "log": [], "error": "", "example": False}
 LOCK = threading.Lock()
+MEMO: dict = {}            # per-process caches: library records, candidates, stage views
 
 
-# --------------------------------------------------------------------------- small helpers
+# --------------------------------------------------------------------------- helpers
+
+def project_images() -> Path:
+    return CFG["data"] / "spectra_images"
+
 
 def image_files(d: Path | None) -> list[Path]:
     if not d or not d.is_dir():
@@ -73,6 +83,10 @@ def run_path(name: str) -> Path | None:
     return CFG["run_dir"] / name if CFG["run_dir"] else None
 
 
+def is_example() -> bool:
+    return bool(CFG["run_dir"] and CFG["run_dir"].name.endswith("-example"))
+
+
 def log(line: str) -> None:
     with LOCK:
         RUN["log"].append(line.rstrip())
@@ -84,87 +98,200 @@ def latest_run() -> Path | None:
     return runs[-1] if runs else None
 
 
-# --------------------------------------------------------------------------- reading outputs
-
-def confidence(panel: dict) -> tuple[str, str]:
-    """Heuristic until the extractor exports its own score."""
-    peaks, notes = panel.get("peaks") or [], panel.get("notes") or ""
-    if not peaks:
-        return "low", notes or "no peaks found"
-    if notes.startswith("failed"):
-        return "low", notes
-    if len(peaks) < 3:
-        return "low", f"only {len(peaks)} peaks"
-    if "borrowed" in notes:
-        return "medium", notes
-    if not panel.get("header"):
-        return "medium", "no header read"
-    return "high", notes
+def fnum(v) -> float | None:
+    try:
+        return float(str(v).split()[0])
+    except (TypeError, ValueError, IndexError):
+        return None
 
 
-def load_reviews() -> dict[str, dict]:
-    return {r["spectrum_id"]: r for r in read_csv(CFG["review"] / "flags.csv")}
+# --------------------------------------------------------------------------- extracted panels
 
-
-def load_panels() -> list[dict]:
+def panel_files() -> list[Path]:
     d = run_path("extracted")
-    out = []
     if not d or not d.is_dir():
-        return out
-    reviews = load_reviews()
-    for f in sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime):
+        return []
+    return sorted(d.glob("*.json"), key=lambda p: (p.stat().st_mtime, p.name))
+
+
+def iter_panels():
+    """(image name, panel index, panel count, panel dict) in the order they were read."""
+    for f in panel_files():
         try:
             raw = json.loads(f.read_text())
         except (OSError, json.JSONDecodeError):
             continue
         panels = raw.get("panels", [])
         for k, p in enumerate(panels):
-            conf, why = confidence(p)
-            sid = p.get("spectrum_id") or f.stem
-            out.append({"id": sid, "image": raw.get("image") or f.stem, "panel": k, "n_panels": len(panels),
-                        "n_peaks": len(p.get("peaks") or []), "n_header": len(p.get("header") or {}),
-                        "confidence": conf, "why": why, "review": reviews.get(sid, {}).get("status", "not_reviewed")})
-    return out
+            p.setdefault("spectrum_id", f.stem)
+            yield raw.get("image") or f"{f.stem}.png", k, len(panels), p
 
 
-def load_panel(sid: str) -> dict | None:
+def find_panel(sid: str):
     d = run_path("extracted")
     if not d:
         return None
     for stem in (sid, sid[:-1]):
         f = d / f"{stem}.json"
-        if not f.exists():
-            continue
-        raw = json.loads(f.read_text())
-        panels = raw.get("panels", [])
-        for k, p in enumerate(panels):
-            if p.get("spectrum_id") != sid:
-                continue
-            conf, why = confidence(p)
-            px = p.get("peak_px") or []
-            peaks = sorted(((pk, px[i] if i < len(px) else None) for i, pk in enumerate(p.get("peaks") or [])),
-                           key=lambda t: -t[0][1])
-            return {"id": sid, "image": raw.get("image") or f"{stem}.png", "panel": k, "n_panels": len(panels),
-                    "peaks": [{"mz": a[0], "int": a[1], "px": b} for a, b in peaks],
-                    "header": [{"key": key, "value": (p.get("header") or {}).get(key)} for key in HEADER_ORDER],
-                    "plot_box_px": p.get("plot_box_px"), "notes": p.get("notes", ""),
-                    "confidence": conf, "why": why, "review": load_reviews().get(sid, {}),
-                    "molecules": [c for r in molecules() if r["id"] == sid for c in r["candidates"]]}
+        if f.exists():
+            raw = json.loads(f.read_text())
+            panels = raw.get("panels", [])
+            for k, p in enumerate(panels):
+                if p.get("spectrum_id") == sid:
+                    return raw.get("image") or f"{stem}.png", k, len(panels), p
     return None
 
 
-def save_review(sid: str, status: str, note: str) -> None:
-    if status not in STATUSES:
-        raise ValueError(status)
-    rows = load_reviews()
-    rows[sid] = {"spectrum_id": sid, "status": status, "note": note.replace("\n", " ")[:300],
-                 "time": time.strftime("%Y-%m-%d %H:%M")}
-    CFG["review"].mkdir(parents=True, exist_ok=True)
-    with (CFG["review"] / "flags.csv").open("w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["spectrum_id", "status", "note", "time"])
-        w.writeheader()
-        w.writerows(sorted(rows.values(), key=lambda r: r["spectrum_id"]))
+def peaks_with_px(p: dict) -> list[dict]:
+    px = p.get("peak_px") or []
+    return [{"mz": mz, "int": it, "px": px[i] if i < len(px) else None}
+            for i, (mz, it) in enumerate(p.get("peaks") or [])]
 
+
+# --------------------------------------------------------------------------- Library 1 view
+
+def library_records():
+    """The Library 1 cache written by biohack.match (precursor, mode, smiles, ik14, name, mz, sqrt-int, norm)."""
+    if "lib" not in MEMO:
+        MEMO["lib"] = pickle.loads(CFG["cache"].read_bytes()) if CFG["cache"].exists() else None
+    return MEMO["lib"]
+
+
+def pair_peaks(q: list, lib_mz, lib_w, tol: float = L1_TOL) -> list[list[int]]:
+    """One-to-one pairs, query peaks taken by intensity, as biohack.match.cosine does."""
+    used, pairs = set(), []
+    for i in sorted(range(len(q)), key=lambda i: -q[i][1]):
+        best, best_j = 0.0, -1
+        for j, mz in enumerate(lib_mz):
+            if j not in used and abs(mz - q[i][0]) <= tol and lib_w[j] > best:
+                best, best_j = lib_w[j], j
+        if best_j >= 0:
+            used.add(best_j)
+            pairs.append([i, best_j])
+    return pairs
+
+
+def view_lib1(sid: str | None) -> dict:
+    rows = [r for r in read_csv(run_path("ids_library1.csv")) if r.get("smiles") or r.get("inchikey14")]
+    out = {"ids": [r["spectrum_id"] for r in rows], "reason": ""}
+    if is_example():
+        out["reason"] = "Example run. The example set ships with its answers, so no library search ran."
+        return out
+    if not rows:
+        out["reason"] = "No Library 1 results yet."
+        return out
+    row = next((r for r in rows if r["spectrum_id"] == sid), rows[-1])
+    found = find_panel(row["spectrum_id"])
+    if not found:
+        out["reason"] = f"Spectrum {row['spectrum_id']} is not in this run's extracted files."
+        return out
+    query = [list(x) for x in found[3].get("peaks") or []]
+    out.update(id=row["spectrum_id"], query=query, smiles=row.get("smiles", ""),
+               inchikey14=row.get("inchikey14", ""), score=fnum(row.get("score")),
+               n_matched=fnum(row.get("n_matched_peaks")), library=None, pairs=[])
+    lib = library_records()
+    if lib is None:
+        out["reason"] = f"Library cache not found at {CFG['cache']}, so the reference spectrum can't be drawn."
+        return out
+    from biohack.match import cosine
+    prec = fnum((found[3].get("header") or {}).get("PEPMASS"))
+    best = None
+    for rec in lib:
+        if rec[3] != row.get("inchikey14"):
+            continue
+        if prec is not None and abs(rec[0] - prec) > 0.02:
+            continue
+        score, _ = cosine([q[0] for q in query], [q[1] for q in query], rec[5], rec[6], rec[7], tol=L1_TOL)
+        if best is None or score > best[0]:
+            best = (score, rec)
+    if best is None:
+        out["reason"] = "The matched molecule's reference spectrum isn't in the library cache."
+        return out
+    rec = best[1]
+    lib_mz = [float(x) for x in rec[5]]
+    lib_w = [float(w) for w in rec[6]]
+    out["library"] = {"mz": lib_mz, "int": [w * w for w in lib_w], "precursor": rec[0], "name": rec[4]}
+    out["pairs"] = pair_peaks(query, lib_mz, lib_w)          # cache stores sqrt(intensity)
+    return out
+
+
+# --------------------------------------------------------------------------- Library 2 view
+
+def candidates():
+    if "cands" not in MEMO:
+        path = CFG["data"] / "candidates" / "candidates.csv"
+        if not path.exists():
+            MEMO["cands"] = None
+        else:
+            from biohack.library2 import load_candidates
+            MEMO["cands"], _ = load_candidates(path)
+    return MEMO["cands"]
+
+
+def view_lib2(sid: str | None) -> dict:
+    rows = read_csv(run_path("ids_library2.csv"))
+    out = {"ids": [r["spectrum_id"] for r in rows], "reason": ""}
+    if is_example():
+        out["reason"] = "Example run. The example set ships with its answers, so no candidate screen ran."
+        return out
+    cands = candidates()
+    if cands is None:
+        out["reason"] = f"Candidates file not found under {CFG['data']}/candidates/."
+        return out
+    if not rows:
+        out["reason"] = "No Library 2 results yet."
+        return out
+    row = next((r for r in rows if r["spectrum_id"] == sid), rows[-1])
+    key = (str(CFG["run_dir"]), row["spectrum_id"])
+    if key in MEMO:
+        return {**MEMO[key], "ids": out["ids"]}
+    found = find_panel(row["spectrum_id"])
+    if not found:
+        out["reason"] = f"Spectrum {row['spectrum_id']} is not in this run's extracted files."
+        return out
+    from biohack.library2 import screen_panel, shortlist_panel
+    panel = {"spectrum_id": row["spectrum_id"], "header": found[3].get("header") or {},
+             "peaks": [list(x) for x in found[3].get("peaks") or []]}
+    ladder = [{"ppm": None, "n": len(cands)}]
+    last = None
+    for ppm in L2_PPM_LADDER:
+        last = shortlist_panel(panel, cands, ppm=ppm)
+        ladder.append({"ppm": ppm, "n": len(last["candidates"]), "window_da": last["mass_screening"]["window_da"]})
+    screening = last["mass_screening"] if last else {}
+    survivors = sorted(last["candidates"], key=lambda c: min(abs(h["mass_error_da"] or 0) for h in c["hypotheses"]))[:12] if last else []
+    ranked = []
+    if survivors:
+        keep = {c["candidate_id"] for c in survivors}
+        record = screen_panel(panel, [c for c in cands if c.candidate_id in keep], ppm=L2_PPM_LADDER[-1])
+        for c in record["candidates"][:5]:
+            best = next(h for h in c["hypotheses"] if h["adduct"] == c["best_adduct"])
+            ranked.append({"candidate_id": c["candidate_id"], "formula": c["formula"], "smiles": c["smiles"],
+                           "explained": c["score"], "matched": c["matched_peak_count"], "adduct": c["best_adduct"],
+                           "predicted": sorted({round(f["mz"], 4) for f in best["fragments"]["peaks"]}),
+                           "matched_mz": c["matched_mz"]})
+    res = {"id": row["spectrum_id"], "observed": panel["peaks"], "ladder": ladder,
+           "status": screening.get("status"), "status_reason": screening.get("reason"),
+           "observed_mz": screening.get("observed_mz"), "ranked": ranked,
+           "chosen": row.get("candidate_id", ""), "reason": ""}
+    MEMO[key] = res
+    return {**res, "ids": out["ids"]}
+
+
+def view_read(sid: str | None) -> dict:
+    panels = list(iter_panels())
+    ids = [p["spectrum_id"] for _, _, _, p in panels]
+    if not panels:
+        return {"ids": [], "reason": "No extracted files yet."}
+    pick = next((x for x in panels if x[3]["spectrum_id"] == sid), None)
+    if pick is None:                         # newest panel that has peaks, else newest
+        pick = next((x for x in reversed(panels) if x[3].get("peaks")), panels[-1])
+    image, k, n, p = pick
+    return {"ids": ids, "id": p["spectrum_id"], "image": image, "panel": k, "n_panels": n,
+            "peaks": [list(x) for x in p.get("peaks") or []], "header": p.get("header") or {},
+            "notes": p.get("notes", ""), "reason": ""}
+
+
+# --------------------------------------------------------------------------- results
 
 _formula_cache: dict[str, str] = {}
 
@@ -173,39 +300,34 @@ def formula(smiles: str) -> str:
     if not smiles:
         return ""
     if smiles not in _formula_cache:
-        try:
-            from rdkit import Chem, RDLogger
-            from rdkit.Chem.rdMolDescriptors import CalcMolFormula
-            RDLogger.DisableLog("rdApp.*")
-            m = Chem.MolFromSmiles(smiles)
-            _formula_cache[smiles] = CalcMolFormula(m) if m else ""
-        except ImportError:
-            _formula_cache[smiles] = ""
+        from rdkit import Chem, RDLogger
+        from rdkit.Chem.rdMolDescriptors import CalcMolFormula
+        RDLogger.DisableLog("rdApp.*")
+        m = Chem.MolFromSmiles(smiles)
+        _formula_cache[smiles] = CalcMolFormula(m) if m else ""
     return _formula_cache[smiles]
 
 
 def molecules() -> list[dict]:
     groups: dict[str, list] = {}
-    for lib, name in (("Library 1", "ids_library1.csv"), ("Library 2", "ids_library2.csv")):
+    sources = (("Answer key", "answers.csv"),) if is_example() else (
+        ("Library 1", "ids_library1.csv"), ("Library 2", "ids_library2.csv"))
+    for src, name in sources:
         for r in read_csv(run_path(name)):
             if not (r.get("smiles") or r.get("inchikey14")):
                 continue
-            try:
-                score = float(r["score"]) if r.get("score") not in (None, "") else None
-            except ValueError:
-                score = None
             groups.setdefault(r["spectrum_id"], []).append({
-                "library": lib, "smiles": r.get("smiles", ""), "inchikey14": r.get("inchikey14", ""),
-                "score": score, "formula": formula(r.get("smiles", "")),
-                "detail": (f"{r['n_matched_peaks']} matched peaks" if r.get("n_matched_peaks")
-                           else f"{r['n_candidates_in_mass_window']} in mass window"
-                           if r.get("n_candidates_in_mass_window") else ""),
+                "source": src, "smiles": r.get("smiles", ""), "inchikey14": r.get("inchikey14", ""),
+                "score": fnum(r.get("score")), "formula": formula(r.get("smiles", "")),
+                "n_matched": fnum(r.get("n_matched_peaks")),
+                "n_window": fnum(r.get("n_candidates_in_mass_window")),
+                "candidate_id": r.get("candidate_id", ""),
             })
     rows = []
     for sid, cands in groups.items():
-        cands.sort(key=lambda c: -(c["score"] or 0))
-        rows.append({"id": sid, "candidates": cands, "best": cands[0]["score"]})
-    rows.sort(key=lambda r: (-(r["best"] or 0), r["id"]))
+        cands.sort(key=lambda c: (c["source"] != "Library 1", -(c["score"] or 0)))   # measured match first
+        rows.append({"id": sid, "candidates": cands})
+    rows.sort(key=lambda r: r["id"])
     return rows
 
 
@@ -213,49 +335,54 @@ def binding() -> dict:
     src = run_path("targets.csv")
     if not (src and src.exists()):
         src = CFG["submission"] / "targets.csv"
+    rows = read_csv(src)
     targets = {f"target_{n}": [] for n in range(1, 6)}
-    for r in read_csv(src):
+    for r in rows:
         t = str(r.get("target_id", ""))
         t = t if t.startswith("target_") else f"target_{t}"
         targets.setdefault(t, []).append({"spectrum_id": r.get("spectrum_id", ""), "rank": r.get("rank", "")})
     for v in targets.values():
         v.sort(key=lambda r: str(r["rank"]))
-    return {"source": str(src), "targets": [{"id": k, "picks": v} for k, v in targets.items()]}
+    return {"source": str(src), "has_rows": bool(rows), "targets": [{"id": k, "picks": v} for k, v in targets.items()]}
 
 
 def export_checks() -> list[dict]:
     sub, checks = CFG["submission"], []
-
-    def add(name, ok, detail):
-        checks.append({"name": name, "ok": ok, "detail": detail})
-
     mgf = sub / "spectra.mgf"
-    if mgf.exists():
-        titles = [l[6:].strip() for l in mgf.read_text().splitlines() if l.startswith("TITLE=")]
-        bad = [t for t in titles if not TITLE_RE.match(t)]
-        add("spectra.mgf", bool(titles) and not bad,
-            f"{len(titles)} spectra" + (f", {len(bad)} titles not like 0578 / 0578a" if bad else ""))
-    else:
-        add("spectra.mgf", False, "missing")
+    titles = [l[6:].strip() for l in mgf.read_text().splitlines() if l.startswith("TITLE=")] if mgf.exists() else []
+    bad = [t for t in titles if not TITLE_RE.match(t)]
+    checks.append({"name": "spectra.mgf", "ok": bool(titles) and not bad,
+                   "detail": (f"{len(titles)} spectra" + (f", {len(bad)} titles not like 0578 or 0578a" if bad else "")) if titles else "no spectra yet"})
     s = read_csv(sub / "structures.csv")
-    add("structures.csv", bool(s), f"{len(s)} rows, {sum(bool(r.get('smiles')) for r in s)} with SMILES" if s else "no rows yet")
+    checks.append({"name": "structures.csv", "ok": bool(s), "detail": f"{len(s)} rows, {sum(bool(r.get('smiles')) for r in s)} with SMILES" if s else "no rows yet"})
     t = read_csv(sub / "targets.csv")
     per: dict = {}
     for r in t:
         per.setdefault(r.get("target_id"), []).append(r)
     over = [k for k, v in per.items() if len(v) > 3]
-    add("targets.csv", bool(t) and not over, f"{len(per)} proteins, {len(t)} picks" + (f"; >3 for {', '.join(over)}" if over else "") if t else "no picks yet")
+    checks.append({"name": "targets.csv", "ok": bool(t) and not over,
+                   "detail": (f"{len(per)} proteins, {len(t)} picks" + (f", more than 3 for {', '.join(over)}" if over else "")) if t else "no picks yet"})
     return checks
+
+
+def run_stats() -> dict:
+    panels = list(iter_panels())
+    return {"spectra": len(panels), "images": len({x[0] for x in panels}),
+            "stacked": len({x[0] for x in panels if x[2] > 1}),
+            "with_peaks": sum(bool(x[3].get("peaks")) for x in panels),
+            "peaks": sum(len(x[3].get("peaks") or []) for x in panels),
+            "lib1": len([r for r in read_csv(run_path("ids_library1.csv")) if r.get("smiles") or r.get("inchikey14")]),
+            "lib2": len([r for r in read_csv(run_path("ids_library2.csv")) if r.get("smiles") or r.get("inchikey14")])}
 
 
 # --------------------------------------------------------------------------- pipeline
 
-def new_run(demo: bool) -> None:
-    run_dir = RUNS / (time.strftime("%Y%m%d-%H%M%S") + ("-example" if demo else ""))
+def new_run(example: bool) -> None:
+    run_dir = RUNS / (time.strftime("%Y%m%d-%H%M%S") + ("-example" if example else ""))
     (run_dir / "extracted").mkdir(parents=True, exist_ok=True)
     CFG["run_dir"] = run_dir
     with LOCK:
-        RUN.update(state="running", stage=0, log=[], error="", demo=demo, started=time.time(),
+        RUN.update(state="running", stage=0, log=[], error="", example=example,
                    stages=[{**s, "status": "waiting", "done": 0, "total": 0, "detail": ""} for s in STAGES])
 
 
@@ -279,40 +406,45 @@ def stream(cmd: list[str]) -> int:
     return proc.wait()
 
 
-def run_real() -> None:
-    py, rd, images = sys.executable, CFG["run_dir"], CFG["images"]
+def extract_stage(images: Path, rd: Path) -> bool:
     n = len(image_files(images))
-    # 1. read images
     stage_set(0, status="running", total=n)
-    if not shutil.which("tesseract"):
-        return fail(0, "Tesseract isn't installed on this account, and the image reader needs it. "
-                       "Install it with `brew install tesseract`, or try the example.")
-    code = stream([py, "-m", "biohack.extract", "--dir", str(images), "--out", str(rd / "extracted"),
-                   "--mgf", str(rd / "spectra.mgf")])
+    code = stream([sys.executable, "-m", "biohack.extract", "--dir", str(images),
+                   "--out", str(rd / "extracted"), "--mgf", str(rd / "spectra.mgf")])
     if code:
-        return fail(0, f"The image reader stopped with an error (exit {code}). See the process log.")
+        fail(0, f"The image reader stopped with an error (exit {code}). The log has the details.")
+        return False
     stage_set(0, status="done", done=n)
-    # 2. Library 1
-    panels = len(load_panels())
+    return True
+
+
+def run_real() -> None:
+    rd, py = CFG["run_dir"], sys.executable
+    if not shutil.which("tesseract"):
+        stage_set(0, status="running")
+        return fail(0, "Tesseract isn't installed on this account, and the image reader needs it. "
+                       "Install it with brew install tesseract, or try the example.")
+    if not extract_stage(CFG["images"], rd):
+        return
+    panels = run_stats()["spectra"]
     stage_set(1, status="running", total=panels)
     if importlib.util.find_spec("biohack.run_library1") is None:
-        stage_set(1, status="skipped", detail="Library 1 isn't merged into this branch yet")
+        stage_set(1, status="skipped", detail="Library 1 isn't on this branch")
     else:
-        snippet = ("import biohack.run_library1 as m; from pathlib import Path; "
+        snippet = ("import biohack.run_library1 as m, biohack.match as mm; from pathlib import Path; "
+                   f"mm.LIBRARY_PATH = Path({str(CFG['data'] / 'ms_database' / 'library.mgf')!r}); "
                    f"m.INPUT_DIR = Path({str(rd / 'extracted')!r}); m.OUTPUT_FILE = Path({str(rd / 'ids_library1.csv')!r}); m.main()")
-        code = stream([py, "-c", snippet])
-        if code:
-            return fail(1, f"Library 1 stopped with an error (exit {code}). See the process log.")
+        if stream([py, "-c", snippet]):
+            return fail(1, "Library 1 stopped with an error. The log has the details.")
         stage_set(1, status="done", done=panels)
-    # 3. Library 2
     stage_set(2, status="running", total=panels)
     if importlib.util.find_spec("biohack.library2") is None:
         stage_set(2, status="skipped", detail="Library 2 isn't on this branch")
     else:
-        code = stream([py, "-m", "biohack.library2", "--extracted", str(rd / "extracted"),
-                       "--output", str(rd / "ids_library2.csv")])
-        if code:
-            return fail(2, f"Library 2 stopped with an error (exit {code}). See the process log.")
+        if stream([py, "-m", "biohack.library2", "--extracted", str(rd / "extracted"),
+                   "--candidates", str(CFG["data"] / "candidates" / "candidates.csv"),
+                   "--output", str(rd / "ids_library2.csv")]):
+            return fail(2, "Library 2 stopped with an error. The log has the details.")
         stage_set(2, status="done", done=panels)
     with LOCK:
         RUN["state"] = "done"
@@ -340,69 +472,69 @@ def parse_mgf(path: Path) -> list[dict]:
 
 
 def run_example() -> None:
-    """Replay the organisers' invented example through the same screens."""
+    """The organisers' invented example. Real extractor when Tesseract is here, else their own peak lists."""
     rd, images = CFG["run_dir"], EXAMPLE / "example_spectra"
     files = image_files(images)
-    blocks = parse_mgf(EXAMPLE / "spectra.mgf")
-    stage_set(0, status="running", total=len(files))
-    log("Example replay: reading the invented example spectra")
-    for i, f in enumerate(files, 1):
-        time.sleep(0.9)
-        panels = []
-        for b in blocks:
-            if b["id"].rstrip("abc") == f.stem:
-                top = max((p[1] for p in b["peaks"]), default=1) or 1
-                panels.append({"spectrum_id": b["id"], "header": b["header"], "notes": "",
-                               "peaks": [[p[0], round(p[1] / top, 4)] for p in b["peaks"]],
-                               "plot_box_px": None, "peak_px": []})
-        (rd / "extracted" / f"{f.stem}.json").write_text(json.dumps({"image": f.name, "panels": panels}))
-        log(f"{f.name}: {len(panels)} spectra, {sum(len(p['peaks']) for p in panels)} peaks")
-        stage_set(0, done=i)
-    stage_set(0, status="done")
-    answers = [r for r in read_csv(EXAMPLE / "structures.csv") if r.get("smiles")]
-    cols = ["spectrum_id", "smiles", "inchikey14", "score"]
-    for stage, name, rows in ((1, "ids_library1.csv", answers[0::2]), (2, "ids_library2.csv", answers[1::2])):
-        stage_set(stage, status="running", total=len(rows))
-        for i in range(1, len(rows) + 1):
-            time.sleep(0.8)
-            with (rd / name).open("w", newline="") as fh:          # rewrite so counts update live
-                w = csv.DictWriter(fh, fieldnames=cols)
-                w.writeheader()
-                w.writerows({**{c: r.get(c, "") for c in cols}, "score": ""} for r in rows[:i])
-            log(f"{STAGES[stage]['name']}: {rows[i - 1]['spectrum_id']} matched (example answer)")
-            stage_set(stage, done=i)
-        stage_set(stage, status="done")
+    if shutil.which("tesseract"):
+        if not extract_stage(images, rd):
+            return
+    else:
+        stage_set(0, status="running", total=len(files),
+                  detail="Tesseract isn't installed, so this replays the example's own peak lists. No detections to draw.")
+        log("Replaying spectra.mgf from the example set (Tesseract not installed)")
+        blocks = parse_mgf(EXAMPLE / "spectra.mgf")
+        for i, f in enumerate(files, 1):
+            time.sleep(0.9)
+            panels = []
+            for b in blocks:
+                if b["id"].rstrip("abc") == f.stem:
+                    top = max((p[1] for p in b["peaks"]), default=1) or 1
+                    panels.append({"spectrum_id": b["id"], "header": b["header"], "notes": "replayed from the example spectra.mgf",
+                                   "peaks": [[p[0], round(p[1] / top, 4)] for p in b["peaks"]], "plot_box_px": None, "peak_px": []})
+            (rd / "extracted" / f"{f.stem}.json").write_text(json.dumps({"image": f.name, "panels": panels}))
+            log(f"{f.name}: {len(panels)} spectra, {sum(len(p['peaks']) for p in panels)} peaks")
+            stage_set(0, done=i)
+        stage_set(0, status="done")
+    for i in (1, 2):
+        stage_set(i, status="skipped", detail="Example run. The example set ships with its answers, so no library search runs.")
+    shutil.copy(EXAMPLE / "structures.csv", rd / "answers.csv")
     shutil.copy(EXAMPLE / "targets.csv", rd / "targets.csv")
     with LOCK:
         RUN["state"] = "done"
 
 
-def start(demo: bool) -> bool:
+def start(example: bool) -> bool:
     if RUN["state"] == "running":
         return False
-    new_run(demo)
-    threading.Thread(target=run_example if demo else run_real, daemon=True).start()
+    new_run(example)
+    threading.Thread(target=run_example if example else run_real, daemon=True).start()
     return True
+
+
+def stages_from_files() -> list[dict]:
+    """A run opened from disk: rebuild what each stage produced from its files."""
+    stats = run_stats()
+    have = lambda name: bool(run_path(name) and run_path(name).exists())
+    skipped = "Example run. The example set ships with its answers, so no library search ran."
+    return [
+        {**STAGES[0], "status": "done" if stats["spectra"] else "not run", "done": stats["images"], "total": stats["images"], "detail": ""},
+        {**STAGES[1], "status": "skipped" if is_example() else "done" if have("ids_library1.csv") else "not run",
+         "done": stats["lib1"], "total": stats["spectra"], "detail": skipped if is_example() else ""},
+        {**STAGES[2], "status": "skipped" if is_example() else "done" if have("ids_library2.csv") else "not run",
+         "done": stats["lib2"], "total": stats["spectra"], "detail": skipped if is_example() else ""},
+    ]
 
 
 def run_view() -> dict:
     with LOCK:
         r = json.loads(json.dumps(RUN))
-    if r["stage"] == 0 and r["stages"] and not r["demo"]:      # live count of images read so far
-        d = run_path("extracted")
-        if d and d.is_dir():
-            r["stages"][0]["done"] = sum(1 for _ in d.glob("*.json"))
-    panels = load_panels()
-    r["stats"] = {
-        "spectra": len(panels),
-        "images": len({p["image"] for p in panels}),
-        "stacked": len({p["image"] for p in panels if p["n_panels"] > 1}),
-        "peaks": sum(p["n_peaks"] for p in panels),
-        "confidence": {c: sum(p["confidence"] == c for p in panels) for c in ("high", "medium", "low")},
-        "recent": [p["image"] for p in panels[-8:]][::-1],
-        "lib1": len(read_csv(run_path("ids_library1.csv"))),
-        "lib2": len(read_csv(run_path("ids_library2.csv"))),
-    }
+    if r["state"] == "idle" and CFG["run_dir"]:
+        r.update(state="done", stage=2, stages=stages_from_files())
+    if r["stage"] == 0 and r["stages"] and r["state"] == "running" and not r["stages"][0]["detail"]:
+        r["stages"][0]["done"] = len(panel_files())
+    r["stats"] = run_stats()
+    r["example"] = is_example()
+    r["run_dir"] = str(CFG["run_dir"] or "")
     return r
 
 
@@ -425,7 +557,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlparse(self.path)
-        path = unquote(url.path)
+        path, qs = unquote(url.path), parse_qs(url.query)
+        arg = lambda k: (qs.get(k) or [None])[0]
         if path in ("/", "/index.html"):
             return self._send((STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
         if path.startswith("/static/"):
@@ -442,23 +575,28 @@ class Handler(BaseHTTPRequestHandler):
             imgs = image_files(CFG["images"])
             last = latest_run()
             return self._json({
-                "source": CFG["source"], "images_dir": str(CFG["images"] or ""), "n_images": len(imgs),
-                "n_jpg": sum(f.suffix.lower() != ".png" for f in imgs),
-                "project": {"exists": PROJECT_IMAGES.is_dir(), "n": len(image_files(PROJECT_IMAGES))},
-                "example": {"n": len(image_files(EXAMPLE / "example_spectra"))},
+                "source": CFG["source"], "n_images": len(imgs),
+                "project": {"exists": project_images().is_dir(), "n": len(image_files(project_images()))},
+                "example": {"n": len(image_files(EXAMPLE / "example_spectra")),
+                            "peaks": [b["peaks"] for b in parse_mgf(EXAMPLE / "spectra.mgf")]},
                 "last_run": str(last) if last else "", "tesseract": bool(shutil.which("tesseract")),
-                "run_state": RUN["state"],
+                "run_state": RUN["state"], "run_dir": str(CFG["run_dir"] or ""),
             })
         if path == "/api/run":
             return self._json(run_view())
+        if path.startswith("/api/stage/"):
+            key = path.rsplit("/", 1)[1]
+            view = {"read": view_read, "lib1": view_lib1, "lib2": view_lib2}.get(key)
+            if not view:
+                return self._json({"error": "unknown stage"}, 404)
+            try:
+                return self._json({**view(arg("id")), "example": is_example()})
+            except Exception as exc:                     # a view must never take the app down
+                return self._json({"ids": [], "reason": f"Couldn't build this view: {exc!r}"})
         if path == "/api/results":
-            return self._json({"demo": RUN["demo"] or (CFG["run_dir"] and CFG["run_dir"].name.endswith("-example")),
-                               "run_dir": str(CFG["run_dir"] or ""), "stats": run_view()["stats"],
-                               "spectra": load_panels(), "molecules": molecules(), "binding": binding(),
+            return self._json({"example": is_example(), "run_dir": str(CFG["run_dir"] or ""),
+                               "stats": run_stats(), "molecules": molecules(), "binding": binding(),
                                "checks": export_checks()})
-        if path.startswith("/api/spectrum/"):
-            p = load_panel(path.rsplit("/", 1)[1])
-            return self._json(p) if p else self._json({"error": "not found"}, 404)
         self._send(b"not found", "text/plain", 404)
 
     def do_POST(self):
@@ -467,7 +605,6 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
         if path == "/api/upload":
-            # one image per request, into outputs/uploads/<batch>/ (gitignored)
             batch = re.sub(r"[^0-9A-Za-z_-]", "", qs.get("batch", [""])[0])
             name = Path(qs.get("name", [""])[0]).name
             if not batch or Path(name).suffix.lower() not in IMAGE_EXT:
@@ -480,39 +617,33 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/source":
             kind = body.get("kind")
             if kind == "project":
-                CFG.update(source="project", images=PROJECT_IMAGES)
+                CFG.update(source="project", images=project_images())
             elif kind == "example":
                 CFG.update(source="example", images=EXAMPLE / "example_spectra")
             elif kind == "upload":
                 CFG.update(source="upload", images=UPLOADS / re.sub(r"[^0-9A-Za-z_-]", "", body.get("batch", "")))
-            elif kind == "path":
-                CFG.update(source="path", images=Path(body.get("path", "")).expanduser())
             elif kind == "last":
                 last = latest_run()
                 if last:
                     CFG["run_dir"] = last
-                    if last.name.endswith("-example"):
-                        CFG["images"] = EXAMPLE / "example_spectra"
+                    CFG["images"] = EXAMPLE / "example_spectra" if last.name.endswith("-example") else project_images()
                 return self._json({"ok": bool(last)})
             return self._json({"ok": True, "n_images": len(image_files(CFG["images"]))})
         if path == "/api/run":
             if not image_files(CFG["images"]):
-                return self._json({"ok": False, "error": "No images in that folder."}, 400)
+                return self._json({"ok": False, "error": "No PNG or JPG images in that folder."}, 400)
             return self._json({"ok": start(CFG["source"] == "example")})
-        if path == "/api/review":
-            try:
-                save_review(str(body["id"]), str(body["status"]), str(body.get("note", "")))
-            except (KeyError, ValueError):
-                return self._json({"error": f"status must be one of {', '.join(STATUSES)}"}, 400)
-            return self._json({"ok": True})
         self._send(b"not found", "text/plain", 404)
 
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--data", type=Path, default=CFG["data"], help="the challenge data folder")
+    ap.add_argument("--cache", type=Path, default=CFG["cache"], help="Library 1 cache from biohack.match")
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args(argv)
+    CFG.update(data=a.data, cache=a.cache)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     url = f"http://127.0.0.1:{a.port}/"
     print(f"Spectra running at {url}  (Ctrl+C to stop)")

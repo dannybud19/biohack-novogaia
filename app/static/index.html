@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,14 +7,12 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header class="nav">
-  <a class="wordmark" href="#/"><i></i>Spectra</a>
-  <div class="right" id="navright"><span class="tag"><span class="sd high"></span>Runs on this machine</span></div>
-</header>
-<main id="view"></main>
+<div id="banner"></div>
+<nav class="top" id="nav"></nav>
+<div id="bg"></div>
+<main class="page" id="view"></main>
 <input type="file" id="picker" webkitdirectory multiple hidden>
-<script src="/static/charts.js"></script>
-<script src="/static/dots.js"></script>
+<script src="/static/plots.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
