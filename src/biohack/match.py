@@ -1,5 +1,5 @@
 
-"""Library 1: identify molecules by matching MS/MS spectra."""
+"""Fast Library 1 MS/MS spectrum matching."""
 
 from __future__ import annotations
 
@@ -11,14 +11,18 @@ import numpy as np
 from biohack.library import LIBRARY_PATH, read_mgf
 
 
-CACHE = Path("cache/library.pkl")
+CACHE = Path("cache/library_fast.pkl")
 
 
 def load_library():
-    """Load the reference library and cache it for future searches."""
+    """Load reference spectra and precompute their norms."""
 
     if CACHE.exists():
-        return pickle.loads(CACHE.read_bytes())
+        lib = pickle.loads(CACHE.read_bytes())
+        print("Loaded optimised library cache.", flush=True)
+        return lib
+
+    print("Building optimised reference library...", flush=True)
 
     lib = []
 
@@ -33,59 +37,74 @@ def load_library():
         if max_intensity <= 0:
             continue
 
+        order = np.argsort(spectrum.mz)
+
+        mz = spectrum.mz[order].astype(np.float32)
+        intensity = (
+            spectrum.intensity[order] / max_intensity
+        ).astype(np.float32)
+
+        weighted = np.sqrt(np.clip(intensity, 0, None))
+        norm = float(np.linalg.norm(weighted))
+
         lib.append((
             precursor,
             spectrum.meta.get("IONMODE", "").lower(),
             spectrum.meta.get("SMILES", ""),
             spectrum.meta.get("INCHIKEY", "")[:14],
             spectrum.meta.get("COMPOUND_NAME", ""),
-            spectrum.mz.astype(np.float32),
-            (spectrum.intensity / max_intensity).astype(np.float32)
+            mz,
+            weighted,
+            norm,
         ))
 
     lib.sort(key=lambda record: record[0])
 
-    CACHE.parent.mkdir(exist_ok=True)
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
     CACHE.write_bytes(pickle.dumps(lib))
+
+    print(f"Cached {len(lib)} reference spectra.", flush=True)
 
     return lib
 
 
-def cosine(mz_a, int_a, mz_b, int_b, tol=0.07):
-    """Calculate cosine similarity and number of matched query peaks."""
+def cosine(mz_a, int_a, mz_b, weighted_b, norm_b, tol=0.07):
+    """Calculate cosine similarity and matched query peak count."""
 
     order_a = np.argsort(mz_a)
-    order_b = np.argsort(mz_b)
 
-    mz_a = np.asarray(mz_a)[order_a]
-    int_a = np.asarray(int_a)[order_a]
-    mz_b = np.asarray(mz_b)[order_b]
-    int_b = np.asarray(int_b)[order_b]
+    mz_a = np.asarray(mz_a, dtype=np.float32)[order_a]
+    int_a = np.asarray(int_a, dtype=np.float32)[order_a]
 
-    a = np.sqrt(np.clip(int_a, 0, None))
-    b = np.sqrt(np.clip(int_b, 0, None))
+    weighted_a = np.sqrt(np.clip(int_a, 0, None))
+    norm_a = float(np.linalg.norm(weighted_a))
+
+    if norm_a == 0 or norm_b == 0:
+        return 0.0, 0
 
     used = set()
     dot = 0.0
 
-    for i in np.argsort(-a):
-        j = np.searchsorted(mz_b, mz_a[i] - tol)
+    for i in np.argsort(-weighted_a):
+
+        left = np.searchsorted(mz_b, mz_a[i] - tol)
+        right = np.searchsorted(
+            mz_b, mz_a[i] + tol, side="right"
+        )
 
         best = 0.0
         best_j = -1
 
-        while j < len(mz_b) and mz_b[j] <= mz_a[i] + tol:
-            if j not in used and b[j] > best:
-                best = b[j]
+        for j in range(left, right):
+            if j not in used and weighted_b[j] > best:
+                best = weighted_b[j]
                 best_j = j
-            j += 1
 
         if best_j >= 0:
             used.add(best_j)
-            dot += a[i] * best
+            dot += weighted_a[i] * best
 
-    denominator = np.linalg.norm(a) * np.linalg.norm(b)
-    score = dot / (denominator + 1e-12)
+    score = dot / (norm_a * norm_b + 1e-12)
 
     return score, len(used)
 
@@ -98,39 +117,29 @@ def search(
     ionmode=None,
     prec_tol=0.02,
     top=5,
-    frag_tol=0.07
+    frag_tol=0.07,
 ):
-    """
-    Search for matching molecules.
-
-    Uses precursor mass to narrow the search when available.
-    If precursor mass is missing, searches the full library.
-
-    Returns:
-        hits: ranked list of (score, matched_peaks, record)
-        candidate_count: number of reference spectra compared
-    """
-
-    # Step 1: select candidate reference spectra.
+    """Search the reference library and rank distinct molecules."""
 
     if precursor is None:
         candidates = lib
     else:
-        precursors = np.array([record[0] for record in lib])
+        precursors = np.fromiter(
+            (record[0] for record in lib),
+            dtype=np.float64,
+            count=len(lib),
+        )
 
         lo = np.searchsorted(precursors, precursor - prec_tol)
         hi = np.searchsorted(precursors, precursor + prec_tol)
 
         candidates = lib[lo:hi]
 
-    # Step 2: compare fragment peaks.
-
     best_by_molecule = {}
     candidate_count = 0
 
     for record in candidates:
 
-        # Filter by ion mode when both values are available.
         if ionmode and record[1] and record[1] != ionmode.lower():
             continue
 
@@ -141,31 +150,24 @@ def search(
             intensity,
             record[5],
             record[6],
-            tol=frag_tol
+            record[7],
+            tol=frag_tol,
         )
 
-        # Group multiple reference spectra for the same molecule.
         molecule_id = record[3] or record[2] or record[4]
 
-        if molecule_id not in best_by_molecule:
+        current = best_by_molecule.get(molecule_id)
+
+        if current is None or score > current[0]:
             best_by_molecule[molecule_id] = (
                 score,
                 matched_peaks,
-                record
+                record,
             )
-
-        elif score > best_by_molecule[molecule_id][0]:
-            best_by_molecule[molecule_id] = (
-                score,
-                matched_peaks,
-                record
-            )
-
-    # Step 3: rank distinct molecules by similarity.
 
     hits = sorted(
         best_by_molecule.values(),
-        key=lambda hit: -hit[0]
+        key=lambda hit: -hit[0],
     )
 
     return hits[:top], candidate_count

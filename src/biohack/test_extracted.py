@@ -9,7 +9,7 @@ from biohack.match import load_library, search
 
 
 # Read one extracted spectrum.
-file = Path("outputs/extracted/0009.json")
+file = Path("outputs/extracted/0001.json")
 data = json.loads(file.read_text())
 
 panel = data["panels"][0]

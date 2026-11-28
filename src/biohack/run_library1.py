@@ -1,8 +1,9 @@
 
-"""Run Library 1 matching on all extracted spectrum panels."""
+"""Run Library 1 matching with checkpoints and resume support."""
 
 import csv
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -13,11 +14,22 @@ from biohack.match import load_library, search
 
 INPUT_DIR = Path("outputs/extracted")
 OUTPUT_FILE = Path("outputs/ids_library1.csv")
+CHECKPOINT_FILE = Path("outputs/ids_library1.checkpoint.csv")
+STATE_FILE = Path("outputs/ids_library1.progress.json")
+
+CHECKPOINT_EVERY = 10
+
+COLUMNS = [
+    "spectrum_id",
+    "smiles",
+    "inchikey14",
+    "score",
+    "n_matched_peaks",
+    "runner_up_smiles",
+]
 
 
 def parse_precursor(header):
-    """Read precursor mass from an extracted spectrum header."""
-
     value = header.get("PEPMASS") or header.get("PRECURSOR_MZ")
 
     if not value:
@@ -29,67 +41,99 @@ def parse_precursor(header):
         return None
 
 
+def save_state(file_index, byte_offset, counters):
+    """Save checkpoint progress safely."""
+    state = {
+        "next_file_index": file_index,
+        "byte_offset": byte_offset,
+        **counters,
+    }
+
+    temporary = STATE_FILE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, indent=2))
+    temporary.replace(STATE_FILE)
+
+
 def main():
     files = sorted(INPUT_DIR.glob("*.json"))
 
     if not files:
-        raise FileNotFoundError(
-            f"No JSON files found in {INPUT_DIR}"
-        )
+        raise FileNotFoundError("No extracted JSON files found.")
 
-    print(f"Found {len(files)} JSON files.")
+    print(f"Found {len(files)} JSON files.", flush=True)
 
-    print("Loading reference library...")
+    print("Loading reference library...", flush=True)
     library = load_library()
+    print(f"Loaded {len(library)} reference spectra.", flush=True)
 
-    print(f"Loaded {len(library)} reference spectra.")
+    counters = {
+        "total_panels": 0,
+        "successful": 0,
+        "missing_precursor": 0,
+        "empty_panels": 0,
+    }
 
-    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    start_index = 0
 
-    columns = [
-        "spectrum_id",
-        "smiles",
-        "inchikey14",
-        "score",
-        "n_matched_peaks",
-        "runner_up_smiles",
-    ]
+    # Resume from the last completed checkpoint.
+    if STATE_FILE.exists() and CHECKPOINT_FILE.exists():
+        state = json.loads(STATE_FILE.read_text())
 
-    total_panels = 0
-    successful = 0
-    missing_precursor = 0
-    errors = 0
+        start_index = state["next_file_index"]
 
-    with OUTPUT_FILE.open("w", newline="") as csvfile:
-        writer = csv.DictWriter(
-            csvfile,
-            fieldnames=columns
+        for key in counters:
+            counters[key] = state.get(key, 0)
+
+        byte_offset = state["byte_offset"]
+
+        # Discard anything written after the last saved checkpoint.
+        with CHECKPOINT_FILE.open("r+b") as checkpoint:
+            checkpoint.truncate(byte_offset)
+
+        print(
+            f"Resuming from file {start_index + 1}/{len(files)}.",
+            flush=True,
         )
-        writer.writeheader()
 
-        for file_index, file in enumerate(files, start=1):
+    else:
+        # Start a completely new run.
+        with CHECKPOINT_FILE.open("w", newline="") as checkpoint:
+            writer = csv.DictWriter(
+                checkpoint,
+                fieldnames=COLUMNS,
+            )
+            writer.writeheader()
+            checkpoint.flush()
+            os.fsync(checkpoint.fileno())
+            byte_offset = checkpoint.tell()
 
-            try:
+        save_state(start_index, byte_offset, counters)
+        print("Starting a new batch.", flush=True)
+
+    with CHECKPOINT_FILE.open("a", newline="") as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=COLUMNS)
+
+        try:
+            for file_index in range(start_index, len(files)):
+                file = files[file_index]
                 data = json.loads(file.read_text())
 
                 for panel in data.get("panels", []):
-                    total_panels += 1
+                    counters["total_panels"] += 1
 
                     spectrum_id = panel.get("spectrum_id", "")
-
                     header = panel.get("header") or {}
+
                     precursor = parse_precursor(header)
                     ionmode = header.get("IONMODE")
 
                     if precursor is None:
-                        missing_precursor += 1
+                        counters["missing_precursor"] += 1
 
                     peaks = panel.get("peaks") or []
 
-                    mz = [peak[0] for peak in peaks]
-                    intensity = [peak[1] for peak in peaks]
-
-                    if not mz:
+                    if not peaks:
+                        counters["empty_panels"] += 1
                         writer.writerow({
                             "spectrum_id": spectrum_id,
                             "smiles": "",
@@ -99,6 +143,9 @@ def main():
                             "runner_up_smiles": "",
                         })
                         continue
+
+                    mz = [peak[0] for peak in peaks]
+                    intensity = [peak[1] for peak in peaks]
 
                     hits, candidate_count = search(
                         library,
@@ -111,8 +158,7 @@ def main():
 
                     if hits:
                         score, matched_peaks, best_record = hits[0]
-
-                        runner_up_smiles = (
+                        runner_up = (
                             hits[1][2][2] if len(hits) > 1 else ""
                         )
 
@@ -122,10 +168,9 @@ def main():
                             "inchikey14": best_record[3],
                             "score": round(float(score), 6),
                             "n_matched_peaks": matched_peaks,
-                            "runner_up_smiles": runner_up_smiles,
+                            "runner_up_smiles": runner_up,
                         })
-
-                        successful += 1
+                        counters["successful"] += 1
 
                     else:
                         writer.writerow({
@@ -137,22 +182,55 @@ def main():
                             "runner_up_smiles": "",
                         })
 
-            except Exception as error:
-                errors += 1
-                print(f"Error in {file.name}: {error}")
+                # Checkpoint after every 100 completed JSON files.
+                completed = file_index + 1
 
-            if file_index % 100 == 0:
-                print(
-                    f"Processed {file_index}/{len(files)} files; "
-                    f"{total_panels} panels so far."
-                )
+                if (
+                    completed % CHECKPOINT_EVERY == 0
+                    or completed == len(files)
+                ):
+                    csvfile.flush()
+                    os.fsync(csvfile.fileno())
 
-    print("\nBatch matching finished.")
+                    byte_offset = csvfile.tell()
+
+                    save_state(
+                        completed,
+                        byte_offset,
+                        counters,
+                    )
+
+                    print(
+                        f"CHECKPOINT SAVED | "
+                        f"Files: {completed}/{len(files)} | "
+                        f"Panels: {counters['total_panels']} | "
+                        f"Matches: {counters['successful']}",
+                        flush=True,
+                    )
+
+        except KeyboardInterrupt:
+            print(
+                "\nInterrupted. Your last saved checkpoint is safe.",
+                flush=True,
+            )
+            print(
+                "Run the same command again to resume.",
+                flush=True,
+            )
+            return
+
+    # Only publish the final CSV after every input file is processed.
+    CHECKPOINT_FILE.replace(OUTPUT_FILE)
+
+    if STATE_FILE.exists():
+        STATE_FILE.unlink()
+
+    print("\nBATCH COMPLETE", flush=True)
     print("JSON files:", len(files))
-    print("Spectrum panels:", total_panels)
-    print("Successful matches:", successful)
-    print("Panels without precursor mass:", missing_precursor)
-    print("Files with errors:", errors)
+    print("Spectrum panels:", counters["total_panels"])
+    print("Successful matches:", counters["successful"])
+    print("Missing precursor mass:", counters["missing_precursor"])
+    print("Empty panels:", counters["empty_panels"])
     print("Output:", OUTPUT_FILE)
 
 
