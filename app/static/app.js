@@ -8,6 +8,7 @@ const api = async (path, body) => {
 const n = (x) => (x == null ? "" : Number(x).toLocaleString("en-GB"));
 const pc = (x) => (x == null ? "" : Math.round(x * 100));
 let cleanup = [];
+let viewerViews = [], views3d = [];
 const onLeave = (f) => cleanup.push(f);
 const REDUCE = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 let animQueued = false;
@@ -225,13 +226,12 @@ async function viewResults() {
     ${e ? `<details class="sp16" id="acc"><summary>Accuracy by image style${a.extractor_now && !a.extractor_now.startsWith(e.commit) ? ` (measured on extractor ${esc(e.commit)}, now ${esc(a.extractor_now)})` : ""}${a.top1 ? "" : ", molecule top-1 not measured yet"}</summary>
       <div class="card sp16">${styleBars(a.styles)}</div></details>` : ""}
 
-    <div class="row between sp64"><h2 class="heading">Binders</h2><span class="small">Drag a protein to turn it</span></div>
+    <div class="row between sp64"><h2 class="heading">Binders</h2><span class="small">Click a protein to explore it</span></div>
     <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
-      <button class="pcard" data-t="${t.id}"><div class="pview" id="pc${i}"></div><div class="pn">Protein ${t.id.replace("target_", "")}</div>
+      <button class="pcard" data-t="${t.id}" aria-label="Explore protein ${t.id.replace("target_", "")}"><div class="pview" id="pc${i}"></div><span class="explore">Explore</span><div class="pn">Protein ${t.id.replace("target_", "")}</div>
         ${t.picks.length ? t.picks.map((p) => { const m = r.molecules.find((x) => x.id === p.spectrum_id); const c = m && m.candidates[0];
           return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b><span class="f">${c ? esc(c.formula) : ""}</span></div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
       </button>`).join("")}</div>
-    <div id="viewer" class="sp16"></div>
 
     <div class="row between sp64"><h2 class="heading">Molecules</h2><a class="btn sm" href="#/triage">Review all ${n(s.spectra)}</a></div>
     ${named ? `<div class="card white sp24" style="padding:12px 24px"><table><tbody>${r.molecules.map((m) => { const c = m.candidates[0]; return `<tr>
@@ -245,18 +245,22 @@ async function viewResults() {
     <div class="grid3 sp24">${r.checks.map((c) => `<div class="card"><div class="row"><span class="dot" style="background:var(--${c.ok ? "good" : "neutral"})"></span><span class="mono">${esc(c.name)}</span></div><div class="small sp8">${esc(c.detail)}</div></div>`).join("")}</div>
     <p class="tiny sp16">Rebuilt by the pipeline, never edited here. This run is in ${esc(r.run_dir)}/</p>`;
 
-  // 3D protein thumbnails: cartoon, pocket in violet
-  const views = [];
+  // 3D protein thumbnails: pause on hover, click to explore
+  views3d = [];
   r.binding.targets.forEach(async (t, i) => {
     const d = await api(`/api/protein/${t.id}`), el = document.getElementById(`pc${i}`);
     if (!el) return;
     if (d.error) { el.innerHTML = `<div class="empty-plot">No structure file</div>`; return; }
-    views.push(await window.Mol3D.protein(el, d, { compact: true }));
+    views3d[i] = await window.Mol3D.protein(el, d, { compact: true });
   });
-  onLeave(() => views.forEach((v) => window.Mol3D.dispose(v)));
-  $view.querySelectorAll(".pcard").forEach((b) => (b.onclick = (ev) => { if (!ev.target.closest(".pview")) openProtein(r, b.dataset.t); }));
+  onLeave(() => { closeExplorer(); views3d.forEach((v) => window.Mol3D.dispose(v)); views3d = []; });
+  $view.querySelectorAll(".pcard").forEach((b, i) => {
+    b.onmouseenter = () => views3d[i] && views3d[i].pause();
+    b.onmouseleave = () => views3d[i] && views3d[i].resume();
+    b.onclick = () => openExplorer(r, b.dataset.t);
+  });
   const deep = decodeURIComponent((location.hash.match(/protein=([^&]+)/) || [])[1] || "");
-  openProtein(r, deep || (r.binding.targets.find((t) => t.picks.length) || r.binding.targets[0]).id, decodeURIComponent((location.hash.match(/[?&]id=([^&]+)/) || [])[1] || ""));
+  if (deep) openExplorer(r, deep, decodeURIComponent((location.hash.match(/[?&]id=([^&]+)/) || [])[1] || ""));
 }
 
 function styleBars(styles) {
@@ -267,30 +271,93 @@ function styleBars(styles) {
     <p class="tiny sp16">Peak recall per style, hardest first, on charts drawn from made-up spectra so every answer is known. From docs/extractor/TEST_REPORT.md.</p>`;
 }
 
-// the big viewer: one protein, its pocket, and the evidence for one pick
-let viewerViews = [];
-async function openProtein(r, target, pickId) {
+// the explorer: one protein full screen, with its pocket, controls and the evidence for its binders
+let explorer = null;
+function closeExplorer() {
+  if (!explorer) return;
   viewerViews.forEach((v) => window.Mol3D.dispose(v)); viewerViews = [];
-  document.querySelectorAll(".pcard").forEach((b) => b.classList.toggle("on", b.dataset.t === target));
+  explorer.el.remove(); document.removeEventListener("keydown", explorer.keys);
+  document.body.style.overflow = ""; explorer = null;
+  views3d.forEach((v) => v && v.resume());
+}
+async function openExplorer(r, target, pickId) {
+  closeExplorer();
+  views3d.forEach((v) => v && v.pause());
   const t = r.binding.targets.find((x) => x.id === target);
   const sid = pickId || (t.picks[0] && t.picks[0].spectrum_id);
-  const box = document.getElementById("viewer");
-  box.innerHTML = `<div class="card white" style="padding:0;overflow:hidden"><div class="grid2" style="gap:0">
-      <div style="background:var(--taupe);padding:20px"><div class="row between"><span class="title">Protein ${target.replace("target_", "")}</span><span class="small" id="pmeta"></span></div>
-        <div class="big3d" id="big3d"></div>
-        <div class="legend"><span><i style="background:#2b2724;height:4px"></i>Helix</span><span><i style="background:#6f6860;height:4px"></i>Sheet</span><span><i style="background:#bdb5ab;height:4px"></i>Loop</span><span><i style="background:var(--violet);height:4px"></i>Pocket residues</span><span id="poseleg"></span></div></div>
-      <div style="padding:24px" id="ev">${t.picks.length ? `<div class="row">${t.picks.map((p) => `<button class="chip ${p.spectrum_id === sid ? "on" : ""}" data-pick="${esc(p.spectrum_id)}">#${esc(p.rank)} ${esc(p.spectrum_id)}</button>`).join("")}</div><div id="evbody" class="sp24"></div>`
-        : `<div class="empty-plot">No binder guess for this protein yet</div>`}</div>
-    </div></div>`;
+  const el = document.createElement("div");
+  el.className = "explorer"; el.setAttribute("role", "dialog"); el.setAttribute("aria-label", `Protein ${target.replace("target_", "")}`);
+  el.innerHTML = `
+    <div class="ex-stage"><div id="ex3d" class="ex3d"></div>
+      <div class="ex-controls">
+        <div class="seg" data-g="style">${[["cartoon", "Cartoon"], ["surface", "Surface"], ["sticks", "Sticks"]].map(([k, l]) => `<button data-v="${k}" class="${k === "cartoon" ? "on" : ""}">${l}</button>`).join("")}</div>
+        <div class="seg" data-g="colour">${[["position", "Chain position"], ["ss", "Secondary structure"], ["chain", "Chain"]].map(([k, l]) => `<button data-v="${k}" class="${k === "position" ? "on" : ""}">${l}</button>`).join("")}</div>
+        <button class="btn sm" id="exPocket">Focus pocket</button><button class="btn sm ghost" id="exReset">Reset view</button>
+      </div>
+      <div class="ex-legend" id="exLegend"></div>
+      <p class="ex-hint tiny">Drag to turn, scroll to zoom, hover a residue for its name, click one to inspect it</p>
+    </div>
+    <aside class="ex-panel">
+      <div class="row between"><h2 class="heading">Protein ${target.replace("target_", "")}</h2><button class="btn sm ghost" id="exClose" aria-label="Close">Close <kbd>esc</kbd></button></div>
+      <div class="grid2 sp24" id="exStats"></div>
+      <div class="sp24"><div class="row between"><span class="title">Pocket</span><span class="tiny" id="exPocketMeta"></span></div><div class="row sp16" id="exResidues"></div></div>
+      <div class="card sp24" id="exPicked" hidden></div>
+      <div class="sp40"><span class="title">Binders</span>
+        ${t.picks.length ? `<div class="row sp16">${t.picks.map((p) => `<button class="chip ${p.spectrum_id === sid ? "on" : ""}" data-pick="${esc(p.spectrum_id)}">#${esc(p.rank)} ${esc(p.spectrum_id)}</button>`).join("")}</div><div id="evbody" class="sp24"></div>`
+          : `<p class="small sp16">No binder guess for this protein yet.</p>`}</div>
+    </aside>`;
+  document.body.appendChild(el);
+  document.body.style.overflow = "hidden";
+  const keys = (e) => { if (e.key === "Escape") closeExplorer(); };
+  document.addEventListener("keydown", keys);
+  explorer = { el, keys };
+  el.querySelector("#exClose").onclick = closeExplorer;
+  el.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => {
+    el.querySelectorAll("[data-pick]").forEach((x) => x.classList.toggle("on", x === b));
+    showEvidence(target, b.dataset.pick);
+  }));
+
   const d = await api(`/api/protein/${target}`);
-  const el = document.getElementById("big3d");
-  if (d.error) el.innerHTML = `<div class="empty-plot">${esc(d.error)}</div>`;
-  else {
-    viewerViews.push(await window.Mol3D.protein(el, d));
-    document.getElementById("pmeta").textContent = `${n(d.n_residues)} residues, ${d.pocket_residues.length} in the pocket`;
-    document.getElementById("poseleg").innerHTML = d.pose ? `<span><span class="dot d-l2"></span>Docked binder</span>` : `<span class="tiny">No docked pose yet</span>`;
-  }
-  box.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => openProtein(r, target, b.dataset.pick)));
+  const stage = el.querySelector("#ex3d");
+  if (d.error) { stage.innerHTML = `<div class="empty-plot">${esc(d.error)}</div>`; return; }
+  const picked = el.querySelector("#exPicked");
+  const ctl = await window.Mol3D.protein(stage, d, {
+    interactive: true,
+    onPick: (a) => {
+      const near = d.pocket_detail.find((x) => x[1] === a.resi && (x[0] === a.chain || !x[0]));
+      picked.hidden = false;
+      picked.innerHTML = `<div class="row between"><span class="title mono">${esc(a.resn)} ${a.resi}</span><span class="small">${a.chain ? `chain ${esc(a.chain)}` : ""}</span></div>
+        <p class="small sp8">${near ? `Pocket residue, ${near[3]} Å from the pocket centre` : "Outside the pocket"}</p>`;
+    },
+  });
+  if (!ctl) return;
+  viewerViews.push(ctl);
+  const st = ctl.stats();
+  el.querySelector("#exStats").innerHTML = [
+    ["Residues", n(st.residues)], ["Chains", st.chains],
+    ["Helix", `${Math.round(st.helix * 100)}<small>%</small>`], ["Sheet", `${Math.round(st.sheet * 100)}<small>%</small>`],
+  ].map(([k, v]) => `<div class="card stat" style="padding:18px"><div class="k">${k}</div><div class="v" style="font-size:32px">${v}</div></div>`).join("");
+  el.querySelector("#exPocketMeta").textContent = `${d.pocket_detail.length} residues within ${d.pocket_radius} Å of the centre`;
+  el.querySelector("#exResidues").innerHTML = d.pocket_detail.length
+    ? d.pocket_detail.map(([c, r, resn, dist]) => `<button class="chip" data-res="${esc(c)}|${r}" title="${dist} Å from the centre"><span class="dot" style="background:${window.Mol3D.POCKET}"></span>${esc(resn)} ${r}</button>`).join("")
+    : `<span class="small">No pocket recorded for this protein</span>`;
+  el.querySelectorAll("[data-res]").forEach((b) => (b.onclick = () => { const [c, r] = b.dataset.res.split("|"); ctl.pause(); ctl.focusResidue(c, +r); }));
+  el.querySelector("#exPocket").onclick = () => { ctl.pause(); ctl.focusPocket(); };
+  el.querySelector("#exReset").onclick = () => { ctl.reset(); ctl.resume(); };
+  const legend = () => {
+    const on = (g) => el.querySelector(`[data-g="${g}"] .on`).dataset.v;
+    const c = on("colour");
+    el.querySelector("#exLegend").innerHTML = (c === "position"
+      ? `<span>Start of chain</span><span class="ramp" style="background:linear-gradient(90deg,${window.Mol3D.RAMP.join(",")})"></span><span>End</span>`
+      : c === "ss" ? `<span><i style="background:${window.Mol3D.SS.h}"></i>Helix</span><span><i style="background:${window.Mol3D.SS.s}"></i>Sheet</span><span><i style="background:${window.Mol3D.SS.c}"></i>Loop</span>`
+      : `<span>One colour per chain</span>`) + `<span><i style="background:${window.Mol3D.POCKET}"></i>Pocket</span>${d.pose ? `<span><i style="background:#3a3632"></i>Docked binder</span>` : ""}`;
+  };
+  el.querySelectorAll(".seg").forEach((seg) => seg.querySelectorAll("button").forEach((b) => (b.onclick = () => {
+    seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+    if (seg.dataset.g === "style") ctl.setStyle(b.dataset.v); else ctl.setColour(b.dataset.v);
+    legend();
+  })));
+  legend();
   if (sid) showEvidence(target, sid);
 }
 
@@ -314,7 +381,7 @@ async function showEvidence(target, sid) {
     ${m && m.source === "Library 2" ? `<div class="warn"><span class="dot d-l2" style="margin-top:5px"></span><span><b>Weaker evidence.</b> Named from predicted fragments, not a measured spectrum.</span></div>` : ""}
     <div class="row between sp16"><div><div class="title mono">${m ? esc(m.formula) : "Not named"}</div><div class="small sp8">${m ? `<span class="src"><span class="dot ${SRC_DOT[m.source]}"></span>${esc(m.source)}</span>` : ""}</div></div>
       <a class="btn sm" href="#/spectrum/${encodeURIComponent(sid)}">Spectrum ${esc(sid)}</a></div>
-    ${m ? `<div class="row sp16" style="align-items:flex-start;gap:16px;flex-wrap:nowrap"><div class="lig3d" id="lig3d"></div><div class="facts" style="flex:1">${fact}<span class="k">Docking</span><span>${e.docking ? `<span class="mono">${e.docking.score}</span>` : `<span class="tiny">no docking yet</span>`}</span></div></div>` : ""}
+    ${m ? `<div class="evrow sp16"><div class="lig3d" id="lig3d"></div><div class="facts" style="flex:1">${fact}<span class="k">Docking</span><span>${e.docking ? `<span class="mono">${e.docking.score}</span>` : `<span class="tiny">no docking yet</span>`}</span></div></div>` : ""}
     ${chart ? `<div class="sp16">${chart}</div>` : ""}
     <details class="sp16"><summary>What we don't know (${e.unknown.length})</summary><ul class="unknowns sp16">${e.unknown.map((u) => `<li>${esc(u)}</li>`).join("")}</ul></details>`;
   if (m) {

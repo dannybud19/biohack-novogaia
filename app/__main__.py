@@ -401,6 +401,7 @@ def panel_index() -> list[dict]:
 # --------------------------------------------------------------------------- 3D: proteins, ligands, poses
 
 ELEMENTS = {"C": 0, "N": 1, "O": 2, "S": 3}
+POCKET_RADIUS = 8.0     # Å from the pocket centre in pockets.csv
 
 
 def pockets() -> dict:
@@ -421,7 +422,7 @@ def protein(target: str) -> dict | None:
     if not path.exists():
         return None
     pocket = pockets().get(target)
-    atoms, residues, chains, pocket_res = [], set(), set(), set()
+    atoms, residues, chains, pocket_res = [], set(), set(), {}
     for line in path.read_text().splitlines():
         if not line.startswith("ATOM"):
             continue
@@ -436,11 +437,16 @@ def protein(target: str) -> dict | None:
         atoms.append([round(x, 2), round(y, 2), round(z, 2), ELEMENTS.get(el, 4), inside])
         residues.add((line[21], line[22:27]))
         chains.add(line[21])
-        if inside:
-            pocket_res.add((line[21].strip(), int(line[22:26])))
+        if pocket and None not in pocket["centre"]:
+            d = sum((c - pc) ** 2 for c, pc in zip((x, y, z), pocket["centre"])) ** 0.5
+            if d <= POCKET_RADIUS:                          # residues lining the pocket centre, not the whole docking box
+                k = (line[21].strip(), int(line[22:26]))
+                pocket_res[k] = (line[17:20].strip(), min(d, pocket_res.get(k, ("", 1e9))[1]))
     MEMO[key] = {"target": target, "atoms": atoms, "pocket": pocket, "n_atoms": len(atoms),
                  "n_residues": len(residues), "n_chains": len(chains),
-                 "pocket_residues": sorted([c, r] for c, r in pocket_res)}
+                 "pocket_residues": sorted([c, r] for c, r in pocket_res),
+                 "pocket_detail": sorted(([c, r, n, round(d, 1)] for (c, r), (n, d) in pocket_res.items()), key=lambda x: x[3]),
+                 "pocket_radius": POCKET_RADIUS, "chains": sorted(c.strip() or "A" for c in chains)}
     return MEMO[key]
 
 
