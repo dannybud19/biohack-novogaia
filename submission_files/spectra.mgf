@@ -1,0 +1,25 @@
+# Your extracted spectra, one BEGIN IONS ... END IONS block per spectrum.
+#
+# TITLE must be the spectrum ID, which is the only key we score on.
+# A stacked image contributes one block per panel: 0578a, 0578b, ...
+#
+# Fill in whatever metadata you could actually read off the image.
+# No header field is scored automatically -- the peak marks come from
+# the peaks -- but record what the picture shows anyway. Leave a field
+# out entirely if the image does not show it; not every image prints
+# every field.
+#
+# Delete these comment lines before submitting.
+#
+# BEGIN IONS
+# TITLE=0578
+# PEPMASS=428.3107
+# CHARGE=1+
+# IONMODE=positive
+# ADDUCT=[M+H]+
+# COLLISION_ENERGY=22.8
+# INSTRUMENT_TYPE=orbitrap
+# 145.0491 0.12
+# 287.1183 1.00
+# 428.3107 0.44
+# END IONS
