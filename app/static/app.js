@@ -175,8 +175,8 @@ async function viewResults() {
     ${accuracyLine(r.accuracy)}
     <section class="section"><h2>Binders</h2>
       ${r.binding.has_rows ? `<table class="gap"><thead><tr><th>Protein</th><th>Rank 1</th><th>Rank 2</th><th>Rank 3</th></tr></thead><tbody>
-        ${r.binding.targets.map((t) => `<tr><td>${esc(t.id.replace("target_", "Protein "))}</td>${[0, 1, 2].map((k) => `<td>${t.picks[k] ? `<a href="#/spectrum/${encodeURIComponent(t.picks[k].spectrum_id)}">${esc(t.picks[k].spectrum_id)}</a>` : `<span class="muted">none</span>`}</td>`).join("")}</tr>`).join("")}
-      </tbody></table>` : `<p class="gap">No docking yet, so no binder guesses.</p>`}
+        ${r.binding.targets.map((t) => `<tr><td>${esc(t.id.replace("target_", "Protein "))}</td>${[0, 1, 2].map((k) => `<td>${t.picks[k] ? `<button class="link" data-ev="${esc(t.id)}|${esc(t.picks[k].spectrum_id)}">${esc(t.picks[k].spectrum_id)}${molOf(r, t.picks[k].spectrum_id)}</button>` : `<span class="muted">none</span>`}</td>`).join("")}</tr>`).join("")}
+      </tbody></table><p class="data muted gap">Choose a spectrum to see why it was picked.</p><div id="evidence"></div>` : `<p class="gap">No docking yet, so no binder guesses.</p>`}
     </section>
     <section class="section"><h2>Molecules</h2>
       ${r.molecules.length ? `<table class="data gap"><thead><tr><th>Spectrum</th><th>Formula</th><th>SMILES</th><th>Source</th></tr></thead><tbody>
@@ -187,7 +187,53 @@ async function viewResults() {
       <table class="data gap"><tbody>${r.checks.map((c) => `<tr><td>${c.ok ? "ok" : "not ready"}</td><td>${esc(c.name)}</td><td class="muted">${esc(c.detail)}</td></tr>`).join("")}</tbody></table>
       <p class="data muted gap">This run is in ${esc(r.run_dir)}/. The submission is always rebuilt by the pipeline, never edited here.</p>
     </section>`;
+  const deep = decodeURIComponent((location.hash.match(/evidence=([^&]+)/) || [])[1] || "");
+  if (deep.includes("|") && r.binding.has_rows) showEvidence(...deep.split("|"));
 }
+
+const molOf = (r, sid) => { const m = r.molecules.find((x) => x.id === sid); return m && m.candidates[0].formula ? `, ${esc(m.candidates[0].formula)}` : ""; };
+
+// why this molecule: the evidence for one binder, opened in place
+async function showEvidence(target, sid) {
+  const box = document.getElementById("evidence");
+  box.innerHTML = `<p class="gap2 muted">Gathering the evidence for ${esc(sid)}</p>`;
+  const e = await api(`/api/evidence?target=${encodeURIComponent(target)}&id=${encodeURIComponent(sid)}`);
+  if (e.error) { box.innerHTML = `<p class="gap2">${esc(e.error)}</p>`; return; }
+  const m = e.molecule;
+  const weak = m && m.source === "Library 2";
+  let match = "";
+  if (e.lib1 && e.lib1.library) match = `${mirror(e.lib1.query, e.lib1.library, e.lib1.pairs, { height: 280, topLabel: `${sid}, read from the image`, bottomLabel: `measured library spectrum, ${e.lib1.library.name || m.inchikey14}` })}
+      <p class="gap">Library 1: cosine similarity ${e.lib1.score == null ? "not reported" : e.lib1.score.toFixed(2)}, ${e.lib1.pairs.length} of ${e.lib1.query.length} peaks matched within 0.07 m/z.</p>`;
+  else if (e.lib2 && e.lib2.ranked && e.lib2.ranked.length) {
+    const top = e.lib2.ranked[0];
+    match = `${fragments(e.lib2.observed, top.predicted, top.matched_mz, { height: 240 })}
+      <p class="gap">Library 2: ${n(e.lib2.ladder[e.lib2.ladder.length - 1].n)} of ${n(e.lib2.ladder[0].n)} candidates fit the precursor mass within 10 ppm. Predicted fragments of ${esc(top.candidate_id)} explain ${top.matched} observed ${top.matched === 1 ? "peak" : "peaks"}, ${Math.round(top.explained * 100)} per cent of the observed intensity.</p>`;
+  } else if (e.lib1 || e.lib2) match = `<p class="gap">${esc((e.lib1 || e.lib2).reason || "The match can't be drawn.")}</p>`;
+  box.innerHTML = `<div class="section" style="border-top:1px solid var(--ink);padding-top:24px">
+    <h2>Why ${esc(sid)} for ${esc(target.replace("target_", "protein "))}</h2>
+    ${weak ? `<p class="gap"><strong>Weaker evidence.</strong> This molecule was named by Library 2, from predicted fragments. No measured spectrum of it was compared, so treat it as a candidate, not an identification.</p>` : ""}
+    <div class="two gap2">
+      <div>${match || `<p>No library match to show.</p>`}</div>
+      <div>
+        ${m ? `<img alt="Structure of ${esc(m.formula)}" src="/api/structure.svg?smiles=${encodeURIComponent(m.smiles)}" width="360" height="260">
+          <table class="data gap"><tbody>
+            <tr><td>Formula</td><td>${esc(m.formula)}</td></tr>
+            <tr><td>SMILES</td><td style="word-break:break-all">${esc(m.smiles)}</td></tr>
+            <tr><td>Named by</td><td>${esc(m.source)}${m.source === "Library 1" ? ", a measured spectrum" : m.source === "Library 2" ? ", predicted fragments" : ""}</td></tr>
+            <tr><td>Spectrum</td><td><a href="#/spectrum/${encodeURIComponent(sid)}">${esc(sid)}</a>${e.image ? `, from ${esc(e.image)}` : ""}, ${e.n_peaks} peaks</td></tr>
+            <tr><td>Docking score</td><td>${e.docking ? `${e.docking.score} from ${esc(e.docking.source)}` : `<span class="muted">no docking yet</span>`}</td></tr>
+          </tbody></table>` : `<p>No molecule named for this spectrum.</p>`}
+      </div>
+    </div>
+    <h3 class="section">What we don't know</h3>
+    <ul class="data gap" style="max-width:560px;padding-left:18px">${e.unknown.map((u) => `<li style="margin-bottom:8px">${esc(u)}</li>`).join("")}</ul>
+  </div>`;
+  box.scrollIntoView({ block: "start", behavior: REDUCE ? "auto" : "smooth" });
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-ev]");
+  if (b) { const [t, sid] = b.dataset.ev.split("|"); showEvidence(t, sid); }
+});
 
 // how much to trust a result: measured numbers only, with where they came from
 const pc = (x) => (x == null ? "not measured" : `${(x * 100).toFixed(1)} per cent`);

@@ -347,6 +347,69 @@ def binding() -> dict:
     return {"source": str(src), "has_rows": bool(rows), "targets": [{"id": k, "picks": v} for k, v in targets.items()]}
 
 
+def structure_svg(smiles: str) -> str | None:
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem.Draw import rdMolDraw2D
+    RDLogger.DisableLog("rdApp.*")
+    mol = Chem.MolFromSmiles(smiles or "")
+    if mol is None:
+        return None
+    d = rdMolDraw2D.MolDraw2DSVG(360, 260)
+    o = d.drawOptions()
+    o.useBWAtomPalette()
+    o.clearBackground = False
+    o.bondLineWidth = 1.5
+    d.DrawMolecule(mol)
+    d.FinishDrawing()
+    return d.GetDrawingText()
+
+
+def docking_scores() -> dict:
+    """Docking output, when docking has run: a CSV with target_id, spectrum_id and score columns."""
+    found = {}
+    for path in (run_path("docking.csv"), Path("outputs/docking.csv")):
+        for r in read_csv(path):
+            t = str(r.get("target_id", ""))
+            t = t if t.startswith("target_") else f"target_{t}"
+            score = fnum(r.get("score") or r.get("docking_score") or r.get("vina_score"))
+            if score is not None:
+                found[(t, r.get("spectrum_id", ""))] = {"score": score, "source": str(path)}
+        if found:
+            break
+    return found
+
+
+def evidence(target: str, sid: str) -> dict:
+    mol = next((m for m in molecules() if m["id"] == sid), None)
+    found = find_panel(sid)
+    dock = docking_scores().get((target, sid))
+    out = {"target": target, "id": sid, "image": found[0] if found else None,
+           "n_peaks": len(found[3].get("peaks") or []) if found else 0,
+           "header": (found[3].get("header") or {}) if found else {},
+           "molecule": mol["candidates"][0] if mol else None, "docking": dock, "lib1": None, "lib2": None}
+    unknown = []
+    if not found:
+        unknown.append("This spectrum isn't in the run's extracted files.")
+    if mol is None:
+        unknown.append("No molecule has been named for this spectrum.")
+    elif out["molecule"]["source"] == "Library 1":
+        out["lib1"] = view_lib1(sid)
+        if out["lib1"].get("library") is None:
+            unknown.append(out["lib1"].get("reason") or "The library spectrum couldn't be drawn.")
+    elif out["molecule"]["source"] == "Library 2":
+        out["lib2"] = view_lib2(sid)
+        unknown.append("Named from predicted fragments, not a measured spectrum. No reference spectrum of this molecule was compared.")
+    else:
+        unknown.append("Taken from the example's answer key. No library search ran.")
+    if dock is None:
+        unknown.append("No docking score yet, so the binding claim rests on the targets file alone.")
+    if found and not (found[3].get("header") or {}).get("PEPMASS"):
+        unknown.append("No precursor mass was read from the image, so the molecular mass isn't confirmed.")
+    unknown.append("Stereochemistry can't be told apart by MS/MS; isomers that fragment alike remain possible.")
+    out["unknown"] = unknown
+    return out
+
+
 def export_checks() -> list[dict]:
     sub, checks = CFG["submission"], []
     mgf = sub / "spectra.mgf"
@@ -723,6 +786,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/spectrum/"):
             d = spectrum_detail(path.rsplit("/", 1)[1])
             return self._json(d) if d else self._json({"error": "not found"}, 404)
+        if path == "/api/structure.svg":
+            svg = structure_svg(arg("smiles") or "")
+            return self._send(svg.encode(), "image/svg+xml") if svg else self._send(b"", "text/plain", 404)
+        if path == "/api/evidence":
+            try:
+                return self._json(evidence(arg("target") or "", arg("id") or ""))
+            except Exception as exc:
+                return self._json({"error": f"Couldn't assemble the evidence: {exc!r}"})
         if path == "/api/results":
             return self._json({"example": is_example(), "run_dir": str(CFG["run_dir"] or ""),
                                "stats": run_stats(), "molecules": molecules(), "binding": binding(),
@@ -752,6 +823,11 @@ class Handler(BaseHTTPRequestHandler):
                 CFG.update(source="example", images=EXAMPLE / "example_spectra")
             elif kind == "upload":
                 CFG.update(source="upload", images=UPLOADS / re.sub(r"[^0-9A-Za-z_-]", "", body.get("batch", "")))
+            elif kind == "run":
+                run = RUNS / Path(body.get("name", "")).name
+                if (run / "extracted").is_dir():
+                    open_run(run)
+                return self._json({"ok": (run / "extracted").is_dir()})
             elif kind == "last":
                 last = latest_run()
                 if last:
