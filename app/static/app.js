@@ -188,15 +188,70 @@ async function viewResults() {
     </section>`;
 }
 
-// ------------------------------------------------------------------ spectrum (basic; the overlay arrives with item 2)
+// ------------------------------------------------------------------ spectrum detail: the image and what was found on it
 async function viewSpectrum(id) {
-  const v = await api(`/api/stage/read?id=${encodeURIComponent(id)}`);
-  const r = await api("/api/run");
+  const [d, r] = await Promise.all([api(`/api/spectrum/${encodeURIComponent(id)}`), api("/api/run")]);
   chrome({ example: r.example, here: "results" });
-  if (!v.id || v.id !== id) { $view.innerHTML = `<p class="prose">Spectrum ${esc(id)} isn't in this run. <a href="#/results">Back to results</a></p>`; return; }
-  $view.innerHTML = `<p class="data muted"><a href="#/results">Results</a></p><h1 class="gap">${esc(v.id)}</h1>
-    <p class="data muted gap">${esc(v.image)}${v.n_panels > 1 ? `, panel ${"abcdefgh"[v.panel]} of ${v.n_panels}` : ""}</p>
-    <div class="gap2">${spectrum(v.peaks)}</div>`;
+  if (d.error) { $view.innerHTML = `<p class="prose">Spectrum ${esc(id)} isn't in this run. <a href="#/results">Back to results</a></p>`; return; }
+  const hasBoxes = !!d.plot_box_px && d.peaks.some((p) => p.px);
+  $view.innerHTML = `<p class="data muted"><a href="#/results">Results</a></p>
+    <h1 class="gap">${esc(d.id)}</h1>
+    <p class="data muted gap">${esc(d.image)}${d.n_panels > 1 ? `, panel ${"abcdefgh"[d.panel]} of ${d.n_panels}` : ""}, ${d.peaks.length} peaks found</p>
+    <div class="two gap2">
+      <div>
+        ${d.has_image ? `<div class="imgwrap"><canvas id="cv"></canvas></div>
+          <p class="data gap">${hasBoxes ? `<label><input type="checkbox" id="det" checked> Show detections</label> <span class="muted">A ring marks the top of each bar the reader found. A bar with no ring was missed.</span>`
+            : `<span class="muted">This run has no detection positions for this panel${r.example ? ", because the example replay uses the example's own peak lists" : ""}.</span>`}</p>`
+          : `<p class="muted">The original image isn't available to this app.</p>`}
+        <div class="section">${spectrum(d.peaks.map((p) => [p.mz, p.int]))}</div>
+      </div>
+      <div>
+        <h2>Peaks</h2>
+        <table class="data gap peaks"><thead><tr><th>m/z</th><th>intensity</th></tr></thead><tbody>
+          ${d.peaks.map((p, k) => `<tr data-k="${k}"><td class="mono-num">${p.mz.toFixed(4)}</td><td class="mono-num">${(p.int * 100).toFixed(1)}%</td></tr>`).join("") || `<tr><td>No peaks found.</td></tr>`}
+        </tbody></table>
+        <h2 class="section">Header</h2>
+        <table class="data gap"><tbody>${d.header.map((h) => `<tr><td>${h.key}</td><td class="${h.value ? "" : "muted"}">${h.value ? esc(h.value) : "not on the image"}</td></tr>`).join("")}</tbody></table>
+        ${d.notes ? `<p class="data muted gap">Reader note: ${esc(d.notes)}</p>` : ""}
+      </div>
+    </div>`;
+  if (!d.has_image) return;
+  const img = new Image(), cv = document.getElementById("cv");
+  img.src = `/img/${encodeURIComponent(d.image)}`;
+  let hl = -1;
+  const draw = () => {
+    if (!img.naturalWidth) return;
+    const b = d.plot_box_px;
+    let y0 = 0, y1 = img.naturalHeight;
+    if (d.n_panels > 1 && b) { const h = b[3] - b[1]; y0 = Math.max(0, b[1] - 0.35 * h); y1 = Math.min(img.naturalHeight, b[3] + 0.3 * h); }
+    const W = Math.min(960, cv.parentElement.clientWidth), sc = W / img.naturalWidth;
+    cv.width = W; cv.height = Math.round((y1 - y0) * sc);
+    const g = cv.getContext("2d");
+    g.drawImage(img, 0, y0, img.naturalWidth, y1 - y0, 0, 0, W, cv.height);
+    const det = document.getElementById("det");
+    if (!hasBoxes || (det && !det.checked)) return;
+    g.save(); g.translate(0, -y0 * sc);
+    g.strokeStyle = "#0C0C0C"; g.lineWidth = 1; g.setLineDash([4, 3]);
+    g.strokeRect(b[0] * sc + 0.5, b[1] * sc + 0.5, (b[2] - b[0]) * sc, (b[3] - b[1]) * sc);
+    g.setLineDash([]);
+    d.peaks.forEach((p, k) => {
+      if (!p.px) return;
+      const x = p.px[0] * sc, y = p.px[1] * sc, rad = k === hl ? 7 : 4;
+      g.lineWidth = 3; g.strokeStyle = "#F6F7F8"; g.beginPath(); g.arc(x, y, rad, 0, 7); g.stroke();   // halo so the ring reads on any colour
+      g.lineWidth = k === hl ? 2 : 1.25; g.strokeStyle = "#0C0C0C"; g.beginPath(); g.arc(x, y, rad, 0, 7); g.stroke();
+      if (k === hl) { g.beginPath(); g.moveTo(x, y + rad); g.lineTo(x, b[3] * sc); g.stroke(); }
+    });
+    g.restore();
+  };
+  img.onload = draw;
+  const det = document.getElementById("det");
+  if (det) det.onchange = draw;
+  $view.querySelectorAll(".peaks tr[data-k]").forEach((tr) => {
+    tr.onmouseenter = () => { hl = +tr.dataset.k; tr.classList.add("sel"); draw(); };
+    tr.onmouseleave = () => { hl = -1; tr.classList.remove("sel"); draw(); };
+  });
+  window.addEventListener("resize", draw);
+  onLeave(() => window.removeEventListener("resize", draw));
 }
 
 // ------------------------------------------------------------------ router

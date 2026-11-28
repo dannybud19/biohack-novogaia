@@ -380,6 +380,7 @@ def run_stats() -> dict:
 def new_run(example: bool) -> None:
     run_dir = RUNS / (time.strftime("%Y%m%d-%H%M%S") + ("-example" if example else ""))
     (run_dir / "extracted").mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(json.dumps({"images": str(CFG["images"]), "source": CFG["source"]}))
     CFG["run_dir"] = run_dir
     with LOCK:
         RUN.update(state="running", stage=0, log=[], error="", example=example,
@@ -525,6 +526,27 @@ def stages_from_files() -> list[dict]:
     ]
 
 
+def open_run(run_dir: Path) -> None:
+    """Point the app at a finished run, and at the images it read."""
+    CFG["run_dir"] = run_dir
+    meta = json.loads((run_dir / "run.json").read_text()) if (run_dir / "run.json").exists() else {}
+    CFG["images"] = Path(meta["images"]) if meta.get("images") else (
+        EXAMPLE / "example_spectra" if run_dir.name.endswith("-example") else project_images())
+    with LOCK:
+        if RUN["state"] != "running":
+            RUN.update(state="idle", stage=-1, stages=[], log=[], error="")
+
+
+def spectrum_detail(sid: str) -> dict | None:
+    found = find_panel(sid)
+    if not found:
+        return None
+    image, k, n, p = found
+    return {"id": sid, "image": image, "panel": k, "n_panels": n, "plot_box_px": p.get("plot_box_px"),
+            "peaks": peaks_with_px(p), "header": [{"key": h, "value": (p.get("header") or {}).get(h)} for h in HEADER_ORDER],
+            "notes": p.get("notes", ""), "has_image": bool(CFG["images"] and (CFG["images"] / image).exists())}
+
+
 def run_view() -> dict:
     with LOCK:
         r = json.loads(json.dumps(RUN))
@@ -593,6 +615,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({**view(arg("id")), "example": is_example()})
             except Exception as exc:                     # a view must never take the app down
                 return self._json({"ids": [], "reason": f"Couldn't build this view: {exc!r}"})
+        if path.startswith("/api/spectrum/"):
+            d = spectrum_detail(path.rsplit("/", 1)[1])
+            return self._json(d) if d else self._json({"error": "not found"}, 404)
         if path == "/api/results":
             return self._json({"example": is_example(), "run_dir": str(CFG["run_dir"] or ""),
                                "stats": run_stats(), "molecules": molecules(), "binding": binding(),
@@ -625,8 +650,7 @@ class Handler(BaseHTTPRequestHandler):
             elif kind == "last":
                 last = latest_run()
                 if last:
-                    CFG["run_dir"] = last
-                    CFG["images"] = EXAMPLE / "example_spectra" if last.name.endswith("-example") else project_images()
+                    open_run(last)
                 return self._json({"ok": bool(last)})
             return self._json({"ok": True, "n_images": len(image_files(CFG["images"]))})
         if path == "/api/run":
