@@ -102,19 +102,53 @@ The remaining 25% is judged by hand from the repository and the video, in four e
 
 ## How to reproduce our submission
 
-### 1. Read the spectrum images
-
 Needs [uv](https://docs.astral.sh/uv/) and the Tesseract OCR binary. We used **Tesseract 5.5.5**; other
-versions may read some characters differently.
+versions may read some characters differently. The challenge data goes in `data/` as supplied.
 
 ```bash
 brew install tesseract        # Debian/Ubuntu: apt install tesseract-ocr
 uv sync
+uv run python -m biohack      # every submission file, from the images
+```
+
+No network is used. The stages, each reading the files of the one before:
+
+| Stage | Code | Writes |
+|---|---|---|
+| 1 extract | `biohack.extract` | `outputs/extracted/*.json`, `submission_files/spectra.mgf` |
+| 2 library1 | `biohack.run_library1` (spectral search in `data/ms_database/`) | `outputs/ids_library1.csv` |
+| 3 library2 | `biohack.library2` (the 1,500 `data/candidates/`), only for spectra Library 1 is unsure of | `outputs/ids_library2.csv` |
+| 4 merge | `biohack.__main__` | `submission_files/structures.csv` |
+| 5 targets | `biohack.__main__` | `submission_files/targets.csv` |
+
+The merge takes Library 1 when its score reaches `--threshold`, else a Library 2 candidate, else
+Library 1's best guess anyway. Until docking exists, targets come from `src/biohack/manual_picks.csv`
+if present, else a placeholder of three distinct spectra per target.
+
+A full run takes about 45 minutes on an 18-core laptop: 2 for the images, about 37 for Library 1
+(one process; spectra with no printed precursor are compared with the whole library), and a few for
+Library 2, which runs in parallel. Intermediate files and logs go in `outputs/pipeline/`.
+
+Rerun later stages without repeating earlier ones:
+
+```bash
+uv run python -m biohack --skip-extract                        # libraries, merge, targets
+uv run python -m biohack --skip-extract --skip-library1        # Library 2, merge, targets
+uv run python -m biohack --skip-extract --skip-library1 --skip-library2 --threshold 0.8
+uv run python -m biohack --help
+```
+
+Library 1 checkpoints its progress. If it is interrupted, `--skip-extract` resumes it; a run that
+extracts again starts Library 1 over, because its checkpoint then describes old spectra.
+
+### Reading the images on their own
+
+```bash
 uv run python -m biohack.extract
 ```
 
 This reads `data/spectra_images/` and writes `outputs/extracted/<image_id>.json` and
-`submission_files/spectra.mgf` (about 2.5 minutes on an 18-core laptop). No network is used.
+`submission_files/spectra.mgf` (about 2.5 minutes on an 18-core laptop).
 
 It works on any number of images. The command above rebuilds `submission_files/spectra.mgf` from
 whatever is in `data/spectra_images/`, even if the file held more spectra before. To try a few images
