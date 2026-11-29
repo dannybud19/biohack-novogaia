@@ -315,7 +315,7 @@ def read_panels(path: str | Path, *, report_invalid_panels: bool = False) -> Ite
 
 
 def shortlist_panel(panel: dict, candidates: list[Candidate], *, ppm: float = 10,
-                    min_da: float = 0) -> dict:
+                    min_da: float = 0, enforce_mass_window: bool = True) -> dict:
     """Keep each candidate with at least one compatible precursor hypothesis."""
     if any(not math.isfinite(tol) or tol < 0 for tol in (ppm, min_da)):
         raise ValueError("precursor tolerances must be finite and nonnegative")
@@ -364,6 +364,9 @@ def shortlist_panel(panel: dict, candidates: list[Candidate], *, ppm: float = 10
             reason += f"; {ion_issue}"
     elif ion_issue:
         status = "unsupported_ion"
+    elif not enforce_mass_window:
+        status = "relaxed"
+        reason = "fragment fallback after empty precursor window"
 
     formula = str(header.get("FORMULA") or "").strip()
     matches = []
@@ -377,7 +380,7 @@ def shortlist_panel(panel: dict, candidates: list[Candidate], *, ppm: float = 10
                 if expected is None:
                     continue
                 error = expected - observed if observed is not None else None
-                if error is not None and abs(error) > tolerance:
+                if enforce_mass_window and error is not None and abs(error) > tolerance:
                     continue
                 passing.append({
                     "adduct": hypothesis, "expected_precursor_mz": expected,
@@ -469,11 +472,12 @@ def _weight_diagnostic_peaks(record: dict, matched_by_candidate: list[list[int]]
 def screen_panel(panel: dict, candidates: list[Candidate], *, ppm: float = 10,
                  min_da: float = 0, fragment_da: float = FRAGMENT_TOLERANCE_DA,
                  fragment_rule: str = FRAGMENT_RULE_VERSION,
-                 diagnostic_peaks: bool = False) -> dict:
+                 diagnostic_peaks: bool = False, enforce_mass_window: bool = True) -> dict:
     """Rank shortlisted candidates by their best single adduct explanation."""
     if not math.isfinite(fragment_da) or fragment_da < 0:
         raise ValueError("fragment tolerance must be finite and nonnegative")
-    record = shortlist_panel(panel, candidates, ppm=ppm, min_da=min_da)
+    record = shortlist_panel(panel, candidates, ppm=ppm, min_da=min_da,
+                             enforce_mass_window=enforce_mass_window)
     matched_by_candidate = []
     for candidate in record["candidates"]:
         for hypothesis in candidate["hypotheses"]:
@@ -485,7 +489,9 @@ def screen_panel(panel: dict, candidates: list[Candidate], *, ppm: float = 10,
                 panel["peaks"], [peak["mz"] for peak in fragments["peaks"]], fragment_da,
             ))
         best = min(candidate["hypotheses"], key=lambda h: (
-            -h["score"], -h["matched_peak_count"], h["adduct"],
+            -h["score"], -h["matched_peak_count"],
+            abs(h["mass_error_da"]) if not enforce_mass_window and h["mass_error_da"] is not None else 0,
+            h["adduct"],
         ))
         candidate.update({key: best[key] for key in ("score", "matched_peak_count", "matched_mz")})
         candidate["best_adduct"] = best["adduct"]
@@ -561,13 +567,37 @@ def rank_candidates(record: dict, mode: str) -> tuple[list[dict], str]:
     return ranked, "changed mass winner: fragment score broke numerical mass tie"
 
 
+def _rank_precursor_fallback(record: dict) -> tuple[list[dict], str]:
+    """Require positive fragment evidence and prefer smaller precursor errors on ties."""
+    def evidence(candidate: dict) -> tuple[float, int, float]:
+        adduct = next(h for h in candidate["hypotheses"] if h["adduct"] == candidate["best_adduct"])
+        return -candidate["score"], -candidate["matched_peak_count"], abs(adduct["mass_error_da"])
+
+    fragment_rank, _ = rank_candidates(record, "fragment-only")
+    ranked = sorted((c for c in fragment_rank if c["score"] > 0), key=evidence)
+    if not ranked:
+        return [], "no matched fragment evidence outside the precursor window"
+    winner = ranked[0]
+    score, count, error = evidence(winner)
+    for candidate in ranked[1:]:
+        other_score, other_count, other_error = evidence(candidate)
+        if candidate["inchikey14"] != winner["inchikey14"] and other_count == count and (
+            math.isclose(other_score, score, rel_tol=0, abs_tol=1e-12)
+            and math.isclose(other_error, error, rel_tol=0, abs_tol=MASS_TIE_DA)
+        ):
+            return [], "fragment evidence and precursor error tied between structures"
+    return ranked, "ranked outside the precursor window by fragment score"
+
+
 def run_csv(candidates_path: Path, extracted_path: Path, output_path: Path, *,
             ppm: float = 10, min_da: float = 0,
             fragment_da: float = FRAGMENT_TOLERANCE_DA,
             ranking: str = "auto",
             fragment_rule: str = FRAGMENT_RULE_VERSION,
-            diagnostic_peaks: bool = False) -> tuple[int, int]:
+            diagnostic_peaks: bool = False, precursor_fallback: bool = False) -> tuple[int, int]:
     """Write one merge row per supplied panel, with blank fields for a no-call."""
+    if precursor_fallback and (ranking != "auto" or diagnostic_peaks):
+        raise ValueError("precursor fallback requires auto ranking without diagnostic peak weighting")
     candidates, rejected = load_candidates(candidates_path)
     for row in rejected:
         print(f"{candidates_path}:{row['line']}: rejected candidate "
@@ -612,22 +642,36 @@ def run_csv(candidates_path: Path, extracted_path: Path, output_path: Path, *,
                 if mass["status"] == "skipped":
                     print(f"{spectrum_id}: mass filter skipped ({mass['reason']})", file=sys.stderr)
                 ranked, decision = rank_candidates(record, panel_ranking)
-                if panel_ranking != "fragment-only":
+                used_fallback = (precursor_fallback and mass["status"] == "applied"
+                                 and not record["candidates"])
+                if used_fallback:
+                    fallback_record = screen_panel(
+                        panel, candidates, ppm=ppm, min_da=min_da, fragment_da=fragment_da,
+                        fragment_rule=fragment_rule, enforce_mass_window=False,
+                    )
+                    ranked, decision = _rank_precursor_fallback(fallback_record)
+                    print(f"{spectrum_id}: precursor fallback ({decision})", file=sys.stderr)
+                if panel_ranking != "fragment-only" and not used_fallback:
                     print(f"{spectrum_id}: {panel_ranking} decision ({decision})", file=sys.stderr)
                 if ranked:
                     row.update({key: ranked[0][key] for key in CSV_COLUMNS[1:5]})
                     for rank, candidate in enumerate(ranked[:5], start=1):
                         score = candidate["score"]
                         score_text = f"{score:.6f}" if score is not None else "n/a"
+                        fallback_info = ""
+                        if used_fallback:
+                            best_adduct = candidate["best_adduct"]
+                            best = next(h for h in candidate["hypotheses"] if h["adduct"] == best_adduct)
+                            fallback_info = f" adduct={best_adduct} mass_error_da={best['mass_error_da']:+.6f}"
                         print(
                             f"{spectrum_id}: rank {rank} {candidate['candidate_id']} "
                             f"score={score_text} "
                             f"matched={candidate['matched_peak_count']} "
-                            f"m/z={candidate['matched_mz']}", file=sys.stderr,
+                            f"m/z={candidate['matched_mz']}{fallback_info}", file=sys.stderr,
                         )
                 else:
                     no_calls += 1
-                    if panel_ranking != "fragment-only" and record["candidates"]:
+                    if used_fallback or (panel_ranking != "fragment-only" and record["candidates"]):
                         reason = decision
                     elif record["candidates"]:
                         reason = "no supported fragment ion rule"
@@ -702,6 +746,8 @@ def main() -> None:
                         help="add experimental middle fragments from two non-ring single bonds")
     parser.add_argument("--diagnostic-peaks", action="store_true",
                         help="upweight matches to peaks shared by fewer candidates")
+    parser.add_argument("--precursor-fallback", action="store_true",
+                        help="with auto CSV ranking, try fragments when a reported precursor excludes every candidate")
     parser.add_argument("--ranking", choices=("auto", "mass-only", "fragment-only", "hybrid"),
                         help="CSV ranking mode (default: auto uses mass-only for usable PEPMASS)")
     args = parser.parse_args()
@@ -709,6 +755,11 @@ def main() -> None:
                                   or args.two_cut_fragments):
         parser.error("--diagnostic-peaks requires single-cut fragment ranking")
     output = args.output or (SHORTLIST_PATH if args.shortlist_only else OUTPUT_PATH)
+    if args.precursor_fallback and (
+        args.shortlist_only or output.suffix.lower() == ".jsonl" or args.diagnostic_peaks
+        or args.ranking not in (None, "auto")
+    ):
+        parser.error("--precursor-fallback requires auto CSV ranking without diagnostic peak weighting")
     fragment_rule = TWO_CUT_RULE_VERSION if args.two_cut_fragments else FRAGMENT_RULE_VERSION
     if args.shortlist_only or output.suffix.lower() == ".jsonl":
         if args.ranking not in (None, "fragment-only"):
@@ -721,7 +772,8 @@ def main() -> None:
         panels, no_calls = run_csv(args.candidates, args.extracted, output,
                                    ppm=args.ppm, min_da=args.min_da, fragment_da=args.fragment_da,
                                    ranking=args.ranking or "auto", fragment_rule=fragment_rule,
-                                   diagnostic_peaks=args.diagnostic_peaks)
+                                   diagnostic_peaks=args.diagnostic_peaks,
+                                   precursor_fallback=args.precursor_fallback)
         print(f"Wrote {output} ({panels} panels, {no_calls} no-calls)")
 
 
