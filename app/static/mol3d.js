@@ -147,8 +147,8 @@
     const map = {};                                            // an explicit colour per atom: surfaces honour a map, not a function
     atoms.forEach((a) => (map[a.serial] = tone(a)));
     const scheme = { prop: "serial", map };
-    v.setStyle({ model }, { cartoon: { colorscheme: scheme, thickness: 0.4 } });
-    v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 1, colorscheme: scheme }, { model });
+    v.setStyle({ model }, { cartoon: { colorscheme: scheme, thickness: 0.55, width: 1.6 } });     // the ribbons carry the shape
+    v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 0.38, colorscheme: scheme }, { model }); // a coloured haze around them
     v.setViewStyle({ style: "outline", color: "#6f7d4a", width: 0.02 });
     v.zoomTo({ model });
     v.zoom(1.08);

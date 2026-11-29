@@ -82,7 +82,10 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 .hero3 .rings { position: absolute; inset: 0; width: 100%; height: 100%; }
 .hero-mol { position: absolute; left: 50%; top: 60%; width: min(820px, 66vw); height: min(700px, 76vh); transform: translate(-50%, -50%); cursor: grab; z-index: 2; touch-action: none; }
 .hero-mol:active { cursor: grabbing; }
-.hero-mol canvas { opacity: .9; filter: brightness(1.12) saturate(1.08); }
+.hero-mol canvas { filter: brightness(1.1) saturate(1.08); }
+.hero-mol::before { content: ""; position: absolute; inset: 16% 20%; border-radius: 46% 54% 50% 50%; filter: blur(38px); opacity: .55; pointer-events: none;
+  background: radial-gradient(40% 40% at 46% 56%, #f6d84c 0%, transparent 70%), radial-gradient(55% 50% at 42% 52%, #e6ea7a 0%, transparent 75%),
+              radial-gradient(35% 35% at 74% 34%, #8cc4ea 0%, transparent 75%), radial-gradient(60% 60% at 60% 50%, #b7dc8a 0%, transparent 80%); }
 .hero-in { position: relative; z-index: 3; max-width: 1280px; margin: 0 auto; padding: 28px 48px 0; pointer-events: none; }
 .hero-in .row, .hero-in button { pointer-events: auto; }
 .hero-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 40px; }
