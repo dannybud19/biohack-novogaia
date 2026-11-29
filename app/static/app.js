@@ -168,16 +168,20 @@ function story(hero, svg, box, beats, cap, first, ctl) {
   };
 
   let P = null, shown = false, raf = 0, t0 = performance.now(), busy = false, alive = true;
-  // between loops the backbone refolds, in 3D, from this protein into the next (see Mol3D.hero's morphTo)
+  // between loops: the protein fades out, the next one swaps in and fades up
   const next = async () => {
     busy = true;
     const nd = await api(`/api/hero/story?i=${(d.i + 1) % d.n}`);
     if (!alive) return;
     callout(false, true); P = null;
     if (shown) { ctl.clearLigand(); shown = false; }
-    await ctl.morphTo(`/api/hero.pdb?id=${nd.pdb}`);
+    const fade = (from, to, duration, ease) => (M && !REDUCE    // driven per frame, so it never waits on the compositor
+      ? M.animate(from, to, { duration, ease, onUpdate: (o) => (molEl.style.opacity = o) }).finished : ((molEl.style.opacity = to), Promise.resolve()));
+    await fade(1, 0, 0.45, "easeIn");
+    await ctl.swap(`/api/hero.pdb?id=${nd.pdb}`);
     if (!alive) return;
     build(nd);
+    fade(0, 1, 0.6, "easeOut");
     t0 = performance.now(); busy = false;
   };
   const frame = (now, fixed) => {
@@ -247,12 +251,9 @@ function story(hero, svg, box, beats, cap, first, ctl) {
   };
   const still = parseFloat((location.hash.match(/story=([\d.]+)/) || [])[1]);   // #/?story=11&s=2 holds one moment of one complex, for screenshots
   const held = REDUCE || !isNaN(still) ? (isNaN(still) ? 11 : still) : null;
-  const onResize = () => { layout(); P = null; callout(false, true); if (held != null && isNaN(heldMorph)) frame(0, held); };
+  const onResize = () => { layout(); P = null; callout(false, true); if (held != null) frame(0, held); };
   window.addEventListener("resize", onResize);
-  const heldMorph = parseFloat((location.hash.match(/morph=([\d.]+)/) || [])[1]);   // #/?morph=0.5 holds one moment of the refold
-  if (!isNaN(heldMorph)) {
-    api(`/api/hero/story?i=${(d.i + 1) % d.n}`).then((nd) => ctl.morphTo(`/api/hero.pdb?id=${nd.pdb}`, { hold: heldMorph }));
-  } else if (held != null) frame(0, held); else raf = requestAnimationFrame(frame);
+  if (held != null) frame(0, held); else raf = requestAnimationFrame(frame);
   return () => { alive = false; cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); if (breathe) breathe.stop(); label.remove(); };
 }
 

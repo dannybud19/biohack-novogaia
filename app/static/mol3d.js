@@ -128,16 +128,12 @@
     const k = Math.min(1, Math.max(0, t)) * (WASH.length - 1), i = Math.min(WASH.length - 2, Math.floor(k)), f = k - i;
     return hex(WASH[i].map((v, j) => v + (WASH[i + 1][j] - v) * f));
   };
-  // the start page's protein. Every structure is centred on the origin as it loads, so one can refold
-  // into the next in the same space: morphTo() hands the ribbons over to a tube along the backbone, moves
-  // the tube's atoms from this protein's backbone to the next one's (twisting as it goes), then hands back.
+  // the start page's protein. Every structure is centred on the origin as it loads, so a swap keeps it in place.
   async function hero(el, url) {
     const v = viewer(el, true);
     v.enableFog(false);                                        // fog fades the far side to white
     v.setViewStyle({ style: "outline", color: "#6f7d4a", width: 0.02 });
     let cur = null, lig = null;
-    const tween = (dur, fn, ease = "easeInOut") => (window.Motion && !reduce
-      ? window.Motion.animate(0, 1, { duration: dur, ease, onUpdate: fn }).finished : (fn(1), Promise.resolve()));
     // add a structure, centred, with its colour wash worked out; drawn only when shown
     const prepare = async (u) => {
       const res = await fetch(u);
@@ -181,47 +177,6 @@
     el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
     spin(true);
 
-    // both backbones resampled to the same number of points, so point i of one becomes point i of the other
-    const N = 520;
-    const resample = (ca) => {
-      const n = ca.length, gap = ca.slice(1).map((q, k) => q[3] !== ca[k][3] || Math.hypot(q[0] - ca[k][0], q[1] - ca[k][1], q[2] - ca[k][2]) > 4.6);
-      const pts = [], cols = [], gaps = [];
-      for (let i = 0; i < N; i++) {
-        const f = (i * (n - 1)) / (N - 1), k = Math.min(n - 2, Math.floor(f)), r = f - k;
-        // Catmull-Rom through the CA atoms, so the tube curves like the ribbon instead of kinking at each residue
-        const p0 = ca[Math.max(0, k - 1)], p1 = ca[k], p2 = ca[k + 1], p3 = ca[Math.min(n - 1, k + 2)], r2 = r * r, r3 = r2 * r;
-        pts.push([0, 1, 2].map((j) => 0.5 * (2 * p1[j] + (p2[j] - p0[j]) * r + (2 * p0[j] - 5 * p1[j] + 4 * p2[j] - p3[j]) * r2 + (3 * p1[j] - p0[j] - 3 * p2[j] + p3[j]) * r3)));
-        cols.push(ca[r < 0.5 ? k : k + 1][4]);
-        if (i < N - 1) { const f2 = ((i + 1) * (n - 1)) / (N - 1); let g = false; for (let q = Math.floor(f); q < Math.ceil(f2); q++) if (gap[q]) g = true; gaps.push(g); }
-      }
-      return { pts, cols, gaps };
-    };
-    const mix = (h1, h2, t) => { const a = parseInt(h1.slice(1), 16), b = parseInt(h2.slice(1), 16); return hex([16, 8, 0].map((s) => ((a >> s) & 255) + ((((b >> s) & 255) - ((a >> s) & 255)) * t))); };
-    // a CA-only model for the tube: a new chain wherever either backbone breaks, so the tube breaks there too
-    const tubeModel = (A, B) => {
-      let chain = 0;
-      const lines = A.pts.map((q, i) => {
-        if (i && (A.gaps[i - 1] || B.gaps[i - 1])) chain++;
-        const ch = String.fromCharCode(65 + (chain % 26));
-        return `ATOM  ${String(i + 1).padStart(5)}  CA  ALA ${ch}${String(i + 1).padStart(4)}    ${q.map((x) => x.toFixed(3).padStart(8)).join("")}  1.00  0.00           C`;
-      });
-      return v.addModel(lines.join("\n") + "\nEND\n", "pdb");
-    };
-    const shape = (A, B, e) => {
-      const lift = Math.sin(Math.PI * e), sc = 1 + 0.08 * lift;
-      return A.pts.map((q, i) => {
-        const u = i / (N - 1), th = lift * (0.6 + 0.9 * u) * 1.1, c = Math.cos(th), s = Math.sin(th);   // a twist that runs along the chain
-        const x = q[0] + (B.pts[i][0] - q[0]) * e, y = q[1] + (B.pts[i][1] - q[1]) * e, z = q[2] + (B.pts[i][2] - q[2]) * e;
-        return [sc * (x * c + z * s), sc * y, sc * (-x * s + z * c)];
-      });
-    };
-    const drawTube = (T, A, B, e, opacity) => {
-      const at = T.selectedAtoms({}), pts = shape(A, B, e), cols = A.cols.map((c, i) => mix(c, B.cols[i], e));
-      at.forEach((a, i) => { a.x = pts[i][0]; a.y = pts[i][1]; a.z = pts[i][2]; });
-      v.setStyle({ model: T }, { cartoon: { style: "trace", thickness: 0.65, colorfunc: (a) => cols[a.serial - 1], opacity } });
-      v.render();
-    };
-
     const ctl = {
       viewer: v, pause() { spin(false); }, resume() { spin(true); },
       // where a point of the crystal structure lands on screen, in window coordinates
@@ -239,26 +194,16 @@
         v.render();
       },
       clearLigand() { if (lig) { v.removeModel(lig); lig = null; } ribbons(cur); v.render(); },
-      // refold into the structure at u. hold (0 to 1) freezes the refold at that point instead, for screenshots
-      async morphTo(u, { hold = null } = {}) {
+      // swap in the structure at u, same camera, ready to fade back in
+      async swap(u) {
         const next = await prepare(u);
         if (!next) return false;
-        v.setStyle({ model: next.model }, {});
-        const A = resample(cur.ca), B = resample(next.ca), T = tubeModel(A, B);
-        if (hold != null) {
-          v.removeAllSurfaces(); v.setStyle({ model: cur.model }, {});
-          drawTube(T, A, B, hold, 1);
-          return true;
-        }
-        v.removeAllSurfaces();
-        await tween(0.5, (t) => { ribbons(cur, Math.max(0.01, 1 - t)); drawTube(T, A, B, 0, Math.max(0.01, t)); });
-        v.setStyle({ model: cur.model }, {});
-        v.zoomTo({ model: next.model }, 2200);                // the camera eases to the new size as the chain refolds
-        await tween(2.2, (e) => drawTube(T, A, B, e, 1), [0.65, 0, 0.35, 1]);
-        await tween(0.6, (t) => { ribbons(next, Math.max(0.01, t)); drawTube(T, A, B, 1, Math.max(0.01, 1 - t)); }, "easeOut");
-        v.removeModel(T); v.removeModel(cur.model);
+        if (lig) { v.removeModel(lig); lig = null; }
+        v.removeAllSurfaces(); v.removeModel(cur.model);
         cur = next;
         show(cur);
+        v.zoomTo({ model: cur.model });
+        v.zoom(1.08);
         v.render();
         return true;
       },
