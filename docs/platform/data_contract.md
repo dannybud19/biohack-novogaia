@@ -14,15 +14,21 @@ uv run python -m app                            # open the app, then pick the ru
 ```
 outputs/runs/<time>-<kind>/
   run.json              where the images and data live for this run
-  extracted/<id>.json   one per image          biohack.extract (Danny)
-  spectra.mgf           one block per panel    biohack.extract (Danny)
-  ids_library1.csv      one row per panel      biohack.run_library1 (Milica)
-  ids_library2.csv      one row per panel      biohack.library2 (Gerald)
-  structures.csv        one row per panel      merge step
-  targets.csv           up to 3 per protein    docking (Milica)
-  docking.csv           one row per pick       docking (Milica), optional
-  poses/target_<n>.sdf  rank-1 pose            docking (Milica), optional
-  log.txt               process log            the app
+  extracted/<id>.json              one per image            biohack.extract
+  spectra.mgf                      one block per panel      biohack.extract
+  ids_library1.csv                 one row per panel        biohack.run_library1
+  ids_library2.csv                 one row per panel        biohack.library2
+  structures.csv                   one row per panel        biohack.__main__ merge
+  structures_sources.csv           one row per panel        biohack.__main__ merge, optional
+  docking_handoff/ligands.csv      one row per molecule     biohack.__main__ ligands, optional
+  docking_handoff/ligand_map.csv   spectrum to molecule     biohack.__main__ ligands, optional
+  docking.csv                      one row per molecule and protein   biohack.modal_dock, optional
+  targets.csv                      up to 3 per protein      biohack.__main__ targets
+  manual_picks.csv                 hand picks               src/biohack/manual_picks.csv, optional
+  poses/target_<n>.sdf             one record per pick      biohack.modal_dock, optional
+  evaluation/binder_handoff_audit.csv  one row per pick     biohack.evaluate_submission, optional
+  evaluation/report.txt            the evaluator's report   biohack.evaluate_submission, optional
+  log.txt                          process log              the app
 ```
 
 `run.json` holds `images` (the image folder), `data` (the folder with `proteins/`, `candidates/` and `ms_database/`), and optionally `cache` (the Library 1 cache) and `"synthetic": true`. A real run uses `data/`.
@@ -46,9 +52,17 @@ outputs/runs/<time>-<kind>/
 
 **`targets.csv`**: `target_id, spectrum_id, rank`, the submission file. `target_id` is `1` to `5`.
 
-**`docking.csv`** *(format proposed here)*: `target_id, spectrum_id, score`, docking score in kcal/mol, lower is better.
+**`structures_sources.csv`**: `spectrum_id, source, score`. `source` is `library1` (score at or above the merge threshold), `library2`, `library1_guess` (below the threshold, nothing better) or `none`. The app labels each molecule with it.
 
-**`poses/target_<n>.sdf`**: the docked binder in the frame of `data/proteins/target_<n>.pdb`.
+**`docking_handoff/ligands.csv`** and **`ligand_map.csv`**: the distinct molecules sent to docking (`ligand_id, smiles`) and which spectra proposed each one.
+
+**`docking.csv`**: every molecule and protein pair docking scored, in `biohack.dock.DOCKING_COLUMNS`: `spectrum_id, target_id, score, pose_file, ligand_id, smiles, molecular_weight, rank_in_target, fast_score, refined_score, exhaustiveness, all_spectrum_ids, error`. Scores are Vina kcal/mol, lower is better; `score` is the refined score when there is one. Only `target_id, spectrum_id, score` are required. The app shows the shortlist per protein, where each pick ranks among everything docked, both runs, and other spectra of the same molecule.
+
+**`manual_picks.csv`**: `target_id, spectrum_id, rank`, plus any extra columns such as `reason`. The app marks those picks "hand" and shows the reason.
+
+**`poses/target_<n>.sdf`**: the docked binders in the frame of `data/proteins/target_<n>.pdb`, one record per pick, each tagged `spectrum_id`. The explorer shows the pose of the pick you choose.
+
+**`evaluation/binder_handoff_audit.csv`**: `biohack.evaluate_submission`'s trace of each pick (`status`, `reason`). It is shown with each pick and summed under Submission.
 
 ## What the synthetic run contains
 
@@ -57,7 +71,9 @@ outputs/runs/<time>-<kind>/
 - **Spectra:** each one is built from the fragments `biohack.library2` predicts for its molecule, plus the precursor and a little noise. Charts are drawn with Pillow. 22% of images are stacked; 15% are JPEG.
 - **The reader:** simulated. Labelled peaks are exact, others land within a pixel, the smallest bars are sometimes missed, and 3% of panels are unreadable. It writes `peak_source`.
 - **Library 1 and Library 2:** the team's own code, run on a synthetic library and on candidates that include close variants of each molecule.
+- **Merge, ligand map, pick layering and evaluation:** the team's own code (`biohack.__main__` stages 4, 5 and 7, `biohack.evaluate_submission`), pointed at the run. `python -m app.synth --downstream <run>` redoes only these.
+- **One hand pick** in `manual_picks.csv`, so the "hand" label can be seen.
 - **Proteins:** five public PDB entries (1HSG, 3PTB, 1EMA, 2LZM, 1UBQ; public domain), each with a pocket centred on its bound ligand or functional residues.
-- **Docking scores and poses:** made up. Poses are the molecule placed at the pocket centre, not docked. Their SDF titles say so.
+- **Docking scores and poses:** made up, in `biohack.modal_dock`'s columns: every shortlisted molecule scored in every pocket, the best eight refined, three poses per protein. Poses are the molecule placed at the pocket centre, not docked; their SDF tags say so.
 
 Every synthetic screen carries a "Synthetic placeholder" banner.

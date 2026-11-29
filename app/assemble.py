@@ -13,6 +13,8 @@ import csv
 import json
 import re
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -22,10 +24,15 @@ CONTRACT = {
     "spectra.mgf": ("biohack.extract (Danny)", None, False),
     "ids_library1.csv": ("biohack.run_library1 (Milica)", ["spectrum_id", "smiles", "inchikey14", "score", "n_matched_peaks", "runner_up_smiles"], False),
     "ids_library2.csv": ("biohack.library2 (Gerald)", ["spectrum_id", "candidate_id", "smiles", "inchikey14", "score", "n_candidates_in_mass_window"], False),
-    "structures.csv": ("merge step", ["spectrum_id", "smiles", "inchikey14"], False),
-    "targets.csv": ("docking (Milica)", ["target_id", "spectrum_id", "rank"], False),
-    "docking.csv": ("docking (Milica)", ["target_id", "spectrum_id", "score"], False),
-    "poses/": ("docking (Milica)", None, False),
+    "structures.csv": ("biohack.__main__ merge", ["spectrum_id", "smiles", "inchikey14"], False),
+    "structures_sources.csv": ("biohack.__main__ merge", ["spectrum_id", "source", "score"], False),
+    "docking_handoff/ligand_map.csv": ("biohack.__main__ ligands", ["ligand_id", "spectrum_id", "smiles"], False),
+    "docking_handoff/ligands.csv": ("biohack.__main__ ligands", ["ligand_id", "smiles"], False),
+    "docking.csv": ("biohack.modal_dock", ["target_id", "spectrum_id", "score"], False),
+    "targets.csv": ("biohack.__main__ targets", ["target_id", "spectrum_id", "rank"], False),
+    "manual_picks.csv": ("src/biohack/manual_picks.csv", ["target_id", "spectrum_id", "rank"], False),
+    "evaluation/binder_handoff_audit.csv": ("biohack.evaluate_submission", ["target_id", "spectrum_id", "status", "reason"], False),
+    "poses/": ("biohack.modal_dock", None, False),
 }
 PANEL_KEYS = {"spectrum_id", "peaks", "header", "plot_box_px", "peak_px", "notes"}
 ID_RE = re.compile(r"^\d{4}[a-h]?$")
@@ -71,7 +78,8 @@ def check(run: Path) -> list[str]:
             if missing:
                 problems.append(f"{name}: missing columns {missing}")
                 continue
-            unknown = {r["spectrum_id"] for r in reader if r.get("spectrum_id") and r["spectrum_id"] not in ids}
+            unknown = {r["spectrum_id"] for r in reader if r.get("spectrum_id") and r["spectrum_id"] not in ids
+                       and name != "docking_handoff/ligands.csv"}
             if unknown:
                 problems.append(f"{name}: {len(unknown)} spectrum ids not in extracted/, e.g. {sorted(unknown)[:3]}")
     t = run / "targets.csv"
@@ -93,6 +101,10 @@ def main(argv=None) -> None:
     ap.add_argument("--ids1", type=Path, default=Path("outputs/ids_library1.csv"))
     ap.add_argument("--ids2", type=Path, default=Path("outputs/ids_library2.csv"))
     ap.add_argument("--structures", type=Path, default=Path("submission_files/structures.csv"))
+    ap.add_argument("--sources", type=Path, default=Path("outputs/pipeline/structures_sources.csv"))
+    ap.add_argument("--handoff", type=Path, default=Path("outputs/docking_handoff"))
+    ap.add_argument("--manual", type=Path, default=Path("src/biohack/manual_picks.csv"))
+    ap.add_argument("--evaluation", type=Path, default=Path("outputs/evaluation"))
     ap.add_argument("--targets", type=Path, default=Path("submission_files/targets.csv"))
     ap.add_argument("--docking", type=Path, default=Path("outputs/docking.csv"))
     ap.add_argument("--poses", type=Path, default=Path("submission_files/poses"))
@@ -105,8 +117,14 @@ def main(argv=None) -> None:
         run = Path("outputs/runs") / (time.strftime("%Y%m%d-%H%M%S") + "-final")
         run.mkdir(parents=True)
         shutil.copytree(a.extracted, run / "extracted")
+        (run / "docking_handoff").mkdir()
+        (run / "evaluation").mkdir()
         for src, name in ((a.mgf, "spectra.mgf"), (a.ids1, "ids_library1.csv"), (a.ids2, "ids_library2.csv"),
-                          (a.structures, "structures.csv"), (a.targets, "targets.csv"), (a.docking, "docking.csv")):
+                          (a.structures, "structures.csv"), (a.sources, "structures_sources.csv"),
+                          (a.handoff / "ligand_map.csv", "docking_handoff/ligand_map.csv"),
+                          (a.handoff / "ligands.csv", "docking_handoff/ligands.csv"),
+                          (a.targets, "targets.csv"), (a.docking, "docking.csv"), (a.manual, "manual_picks.csv"),
+                          (a.evaluation / "binder_handoff_audit.csv", "evaluation/binder_handoff_audit.csv")):
             if src.exists() and src.stat().st_size:
                 shutil.copy(src, run / name)
                 print(f"  {name:18} from {src}")
@@ -114,6 +132,11 @@ def main(argv=None) -> None:
                 print(f"  {name:18} not found at {src}, left out")
         if a.poses.is_dir() and any(a.poses.glob("*.sdf")):
             shutil.copytree(a.poses, run / "poses", ignore=shutil.ignore_patterns("README*"))
+        report = subprocess.run([sys.executable, "-m", "biohack.evaluate_submission", "--extracted", str(run / "extracted"),
+                                 "--structures", str(run / "structures.csv"), "--targets", str(run / "targets.csv")],
+                                capture_output=True, text=True) if (run / "targets.csv").exists() and (run / "structures.csv").exists() else None
+        if report is not None:                # the evaluator's report, so the app can show it
+            (run / "evaluation" / "report.txt").write_text(report.stdout + report.stderr)
         (run / "run.json").write_text(json.dumps({"images": str(a.images), "source": "assembled", "data": str(a.data)}, indent=1))
         print(f"assembled {run}")
     problems = check(run)

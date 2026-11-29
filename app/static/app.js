@@ -29,6 +29,10 @@ const STATE_LABEL = { hit: "Hit", unsure: "Model unsure", no_signal: "No signal"
 const REVIEW_LABEL = { not_reviewed: "Not reviewed", confirmed: "Confirmed", rejected: "Rejected", unsure: "Unsure" };
 const rule = (k) => `<div class="rule sp64"><span>${k}</span></div>`;
 const SRC_DOT = { "Library 1": "d-l1", "Library 2": "d-l2", "Answer key": "d-key" };
+const kcal = (x) => (x == null ? "" : x.toFixed(1).replace("-", "\u2212"));
+// which library the merge took the submitted structure from; example runs have no merge, so their best candidate
+const via = (m) => (m.merge === "library2" ? "Library 2" : m.merge ? "Library 1" : m.candidates[0].source);
+const MERGE_SHORT = { library1: "Library 1", library2: "Library 2", library1_guess: "Library 1, below threshold" };
 
 // ------------------------------------------------------------------ start: a protein in contour rings, from a public PDB entry
 function rings(cv) {
@@ -432,7 +436,9 @@ async function viewResults() {
   chrome({ example: r.example, synthetic: r.synthetic, here: "results" });
   if (!r.run_dir) { $view.innerHTML = `<div class="card sp40" style="text-align:center;padding:64px"><h2 class="heading">No run yet</h2><p class="sp24"><a class="btn fill" href="#/">Start a run</a></p></div>`; return; }
   const s = r.stats, a = r.accuracy, e = a && a.extraction;
-  const named = r.molecules.length, l1 = r.molecules.filter((m) => m.candidates[0].source === "Library 1").length, l2 = named - l1;
+  const subm = r.molecules.filter((m) => m.submitted), named = subm.length;
+  const l1 = subm.filter((m) => via(m) === "Library 1").length, l2 = named - l1, guess = subm.filter((m) => m.merge === "library1_guess").length;
+  const ev = r.evaluation || {}, B = r.binding;
   const withGuess = r.binding.targets.filter((t) => t.picks.length).length;
   $view.innerHTML = `
     <span class="tag sp16">Results</span>
@@ -440,8 +446,8 @@ async function viewResults() {
     <div class="grid4 sp40">
       <div class="card stat"><div class="k">Spectra read</div><div class="v" data-count="${s.spectra}">0</div><div class="s">${n(s.images)} images, ${n(s.stacked)} stacked</div></div>
       <div class="card stat"><div class="k">Molecules named</div><div class="v" data-count="${named}">0</div>
-        ${r.example ? `<div class="s">from the example's answer key</div>` : `<div class="bar"><span style="flex:${l1 || 0.0001};background:var(--violet)"></span><span style="flex:${l2 || 0.0001};background:var(--ember)"></span></div><div class="legend sp8"><span><span class="dot d-l1"></span><b>${n(l1)}</b>&nbsp;Library 1</span><span><span class="dot d-l2"></span><b>${n(l2)}</b>&nbsp;Library 2</span></div>`}</div>
-      <div class="card stat"><div class="k">Proteins with a binder</div><div class="v"><span data-count="${withGuess}">0</span> <small>of 5</small></div><div class="s">${r.binding.has_rows ? "ranked picks from docking" : "no docking yet"}</div></div>
+        ${r.example ? `<div class="s">from the example's answer key</div>` : `<div class="bar"><span style="flex:${l1 || 0.0001};background:var(--violet)"></span><span style="flex:${l2 || 0.0001};background:var(--ember)"></span></div><div class="legend sp8"><span><span class="dot d-l1"></span><b>${n(l1)}</b>&nbsp;Library 1</span><span><span class="dot d-l2"></span><b>${n(l2)}</b>&nbsp;Library 2</span></div>${guess ? `<div class="s">${n(guess)} of Library 1's below the merge threshold</div>` : ""}`}</div>
+      <div class="card stat"><div class="k">Proteins with a binder</div><div class="v"><span data-count="${withGuess}">0</span> <small>of 5</small></div><div class="s">${B.docked ? `${n(s.docked_molecules)} molecules docked into each pocket` : B.has_rows ? "ranked picks, no docking scores" : "no docking yet"}${B.manual ? `, ${B.manual} picked by hand` : ""}</div></div>
       <div class="card stat"><div class="k">Peak recall</div><div class="v">${e ? `<span data-count="${pc(e.recall)}">0</span><small>%</small>` : `<small>not measured</small>`}</div>
         <div class="s">${e ? `${pc(e.precision)}% precision on ${n(e.n_charts)} test charts` : ""}</div></div>
     </div>
@@ -453,19 +459,22 @@ async function viewResults() {
     <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
       <button class="pcard" data-t="${t.id}" aria-label="Explore protein ${t.id.replace("target_", "")}"><div class="pview" id="pc${i}"></div><span class="explore">Explore</span><div class="pn">Protein <span class="fig">${t.id.replace("target_", "")}</span>${r.proteins_from && r.proteins_from[t.id] ? `<span class="tiny" style="display:block;letter-spacing:0">stand-in, PDB ${esc(r.proteins_from[t.id])}</span>` : ""}</div>
         ${t.picks.length ? t.picks.map((p) => { const m = r.molecules.find((x) => x.id === p.spectrum_id); const c = m && m.candidates[0];
-          return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b><span class="f">${c ? esc(c.formula) : ""}</span></div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
+          return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b>${p.manual ? `<span class="hand" title="${esc(p.reason || "Picked by hand")}">hand</span>` : ""}<span class="f">${c ? esc(c.formula) : ""}</span>${p.score != null ? `<span class="kc">${kcal(p.score)}</span>` : ""}</div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
+        ${t.scored ? `<div class="pmeta">Best of ${n(t.scored)} docked <span class="kc">${kcal(t.best)}</span></div>` : ""}
       </button>`).join("")}</div>
 
     ${rule(2)}<div class="row between sp24"><h2 class="heading">Molecules</h2><a class="btn sm" href="#/triage">Review all ${n(s.spectra)}</a></div>
-    ${named ? `<div class="card white sp24" style="padding:12px 24px"><table><tbody>${r.molecules.map((m) => { const c = m.candidates[0]; return `<tr>
+    ${named ? `<div class="card white sp24" style="padding:12px 24px"><table><tbody>${subm.map((m) => { const c = m.candidates[0]; return `<tr>
         <td style="width:110px"><a class="mono" href="#/spectrum/${encodeURIComponent(m.id)}">${esc(m.id)}</a></td>
         <td style="width:150px" class="mono">${esc(c.formula)}</td>
-        <td><span class="src"><span class="dot ${SRC_DOT[c.source]}"></span>${esc(c.source)}</span></td>
-        <td class="small" style="text-align:right">${c.source === "Library 1" && c.score != null ? `cosine ${c.score.toFixed(2)}` : c.source === "Library 2" ? "predicted fragments" : ""}</td></tr>`; }).join("")}</tbody></table></div>`
+        <td><span class="src"><span class="dot ${SRC_DOT[c.source]}"></span>${esc(MERGE_SHORT[m.merge] || c.source)}</span></td>
+        <td class="small" style="text-align:right">${c.source === "Library 1" && c.score != null ? `cosine ${c.score.toFixed(2)}` : c.source === "Library 2" ? [c.candidate_id && esc(c.candidate_id), c.n_window != null && `${n(c.n_window)} in mass window`, c.score != null && `score ${c.score.toFixed(2)}`].filter(Boolean).join(", ") : ""}</td></tr>`; }).join("")}</tbody></table></div>`
       : `<div class="card sp24" style="text-align:center;padding:48px"><p class="small">No library results yet</p></div>`}
 
     ${rule(3)}<div class="row between sp24"><h2 class="heading">Submission</h2></div>
-    <div class="grid3 sp24">${r.checks.map((c) => `<div class="card"><div class="row"><span class="dot" style="background:var(--${c.ok ? "good" : "neutral"})"></span><span class="mono">${esc(c.name)}</span></div><div class="small sp8">${esc(c.detail)}</div></div>`).join("")}</div>
+    <div class="grid4 sp24">${r.checks.map((c) => `<div class="card"><div class="row"><span class="dot" style="background:var(--${c.ok ? "good" : "neutral"})"></span><span class="mono">${esc(c.name)}</span></div><div class="small sp8">${esc(c.detail)}</div></div>`).join("")}</div>
+    ${ev.ran ? `<details class="logbox sp24"><summary>Evaluator${Object.keys(ev.audit).length ? `: ${Object.entries(ev.audit).map(([k, v]) => `${v} ${k}`).join(", ")} of ${Object.values(ev.audit).reduce((a, b) => a + b, 0)} picks traced` : ""}${ev.reasons.length ? ` (${esc(ev.reasons.join("; "))})` : ""}</summary>
+      <pre class="sp16">${ev.report.map(esc).join("\n")}</pre></details>` : ""}
     <p class="tiny sp16">Rebuilt by the pipeline, never edited here. This run is in ${esc(r.run_dir)}/</p>`;
 
   // 3D protein thumbnails: pause on hover, click to explore
@@ -528,6 +537,11 @@ async function openExplorer(r, target, pickId) {
       <div class="sp40"><span class="title">Binders</span>
         ${t.picks.length ? `<div class="row sp16">${t.picks.map((p) => `<button class="chip ${p.spectrum_id === sid ? "on" : ""}" data-pick="${esc(p.spectrum_id)}">#${esc(p.rank)} ${esc(p.spectrum_id)}</button>`).join("")}</div><div id="evbody" class="sp24"></div>`
           : `<p class="small sp16">No binder guess for this protein yet.</p>`}</div>
+      ${t.shortlist.length ? `<div class="sp40"><div class="row between"><span class="title">Docking shortlist</span><span class="tiny">top ${t.shortlist.length} of ${n(t.scored)} scored${t.failed ? `, ${t.failed} failed` : ""}</span></div>
+        <table class="sp16 shortlist"><tbody>${t.shortlist.map((x) => { const pk = t.picks.find((p) => p.spectrum_id === x.spectrum_id); return `<tr class="${pk ? "on" : ""}">
+          <td class="mono tiny">${x.position}</td><td class="mono">${esc(x.spectrum_id)}</td><td class="tiny">${x.weight != null ? `${x.weight.toFixed(0)} Da` : ""}</td>
+          <td class="tiny">${pk ? `pick ${esc(pk.rank)}` : ""}</td><td class="mono" style="text-align:right">${kcal(x.score)}</td></tr>`; }).join("")}</tbody></table>
+        <p class="tiny sp8">Vina score in kcal/mol, lower binds tighter</p></div>` : ""}
     </aside>`;
   document.body.appendChild(el);
   document.body.style.overflow = "hidden";
@@ -538,9 +552,10 @@ async function openExplorer(r, target, pickId) {
   el.querySelectorAll("[data-pick]").forEach((b) => (b.onclick = () => {
     el.querySelectorAll("[data-pick]").forEach((x) => x.classList.toggle("on", x === b));
     showEvidence(target, b.dataset.pick);
+    if (explorer && explorer.ctl) explorer.ctl.showPose(b.dataset.pick);
   }));
 
-  const d = await api(`/api/protein/${target}`);
+  const d = await api(`/api/protein/${target}${sid ? `?id=${encodeURIComponent(sid)}` : ""}`);
   const stage = el.querySelector("#ex3d");
   if (d.error) { stage.innerHTML = `<div class="empty-plot">${esc(d.error)}</div>`; return; }
   const picked = el.querySelector("#exPicked");
@@ -555,6 +570,7 @@ async function openExplorer(r, target, pickId) {
   });
   if (!ctl) return;
   viewerViews.push(ctl);
+  explorer.ctl = ctl;
   const st = ctl.stats();
   el.querySelector("#exStats").innerHTML = [
     ["Residues", n(st.residues)], ["Chains", st.chains],
@@ -605,8 +621,18 @@ async function showEvidence(target, sid) {
     ${m && m.source === "Library 2" ? `<div class="warn"><span class="dot d-l2" style="margin-top:5px"></span><span><b>Weaker evidence.</b> Named from predicted fragments, not a measured spectrum.</span></div>` : ""}
     <div class="row between sp16"><div><div class="title mono">${m ? esc(m.formula) : "Not named"}</div><div class="small sp8">${m ? `<span class="src"><span class="dot ${SRC_DOT[m.source]}"></span>${esc(m.source)}</span>` : ""}</div></div>
       <a class="btn sm" href="#/spectrum/${encodeURIComponent(sid)}">Spectrum ${esc(sid)}</a></div>
-    ${m ? `<div class="evrow sp16"><div class="lig3d" id="lig3d"></div><div class="facts" style="flex:1">${fact}<span class="k">Docking</span><span>${e.docking ? `<span class="mono">${e.docking.score}</span>` : `<span class="tiny">no docking yet</span>`}</span></div></div>` : ""}
+    ${e.manual ? `<div class="warn sp16"><span class="dot" style="background:var(--ember);margin-top:5px"></span><span><b>Picked by hand.</b> ${esc(e.reason || "No reason given.")}</span></div>` : ""}
+    ${m ? `<div class="evrow sp16"><div class="lig3d" id="lig3d"></div><div class="facts" style="flex:1">${fact}
+      ${e.merge && e.merge.label ? `<span class="k">Merge</span><span>${esc(e.merge.label)}</span>` : ""}
+      <span class="k">Docking</span><span>${e.docking && e.docking.score != null ? `<span class="mono">${kcal(e.docking.score)}</span> kcal/mol` : `<span class="tiny">${e.docking && e.docking.error ? "failed" : "no docking yet"}</span>`}</span>
+      ${e.docking && e.docking.score != null ? `<span class="k">In this pocket</span><span>${n(e.docking.position)} of ${n(e.scored_in_pocket)} docked${e.rank ? `, submitted as pick ${esc(e.rank)}` : ""}</span>
+        <span class="k">Runs</span><span class="tiny">${e.docking.fast != null ? `fast ${kcal(e.docking.fast)}` : ""}${e.docking.refined != null ? `, refined ${kcal(e.docking.refined)}` : ""}${e.docking.exhaustiveness ? ` (exhaustiveness ${e.docking.exhaustiveness})` : ""}</span>
+        ${e.docking.spectra.length > 1 ? `<span class="k">Same molecule</span><span class="mono tiny">${e.docking.spectra.map(esc).join(", ")}</span>` : ""}
+        <span class="k">Pose</span><span class="tiny">${e.has_pose ? "shown in the pocket" : "not kept"}</span>` : ""}
+      ${e.audit ? `<span class="k">Evaluator</span><span class="tiny">${esc(e.audit.status)}${e.audit.reason ? `: ${esc(e.audit.reason)}` : ""}</span>` : ""}
+      </div></div>` : ""}
     ${chart ? `<div class="sp16">${chart}</div>` : ""}
+    ${e.alternatives.length ? `<details class="sp16"><summary>Other candidates (${e.alternatives.length})</summary><ul class="unknowns sp16">${e.alternatives.map((c) => `<li><span class="mono">${esc(c.formula)}</span>, ${esc(c.source)}${c.score != null ? `, score ${c.score.toFixed(2)}` : ""}${c.candidate_id ? `, ${esc(c.candidate_id)}` : ""}</li>`).join("")}</ul></details>` : ""}
     <details class="sp16"><summary>What we don't know (${e.unknown.length})</summary><ul class="unknowns sp16">${e.unknown.map((u) => `<li>${esc(u)}</li>`).join("")}</ul></details>`;
   if (m) {
     const res = await fetch(`/api/ligand.sdf?smiles=${encodeURIComponent(m.smiles)}`), el = document.getElementById("lig3d");

@@ -2,6 +2,7 @@
 
     uv run python -m app.synth                    # 150 images, seed 0
     uv run python -m app.synth --images 400 --seed 3
+    uv run python -m app.synth --downstream outputs/runs/<run>   # redo merge, ligands, docking, picks, evaluation
 
 Nothing here touches the challenge data. It writes:
 
@@ -12,7 +13,8 @@ Nothing here touches the challenge data. It writes:
 
 Where the team's own code makes a file, this runs that code on the synthetic inputs, so the
 format is theirs, not a copy: Library 1 (biohack.run_library1) and Library 2 (biohack.library2)
-are run for real. Spectra are built from the fragments biohack.library2 predicts for each
+are run for real, and so are the pipeline's merge, ligand map, pick layering and
+evaluation (biohack.__main__, biohack.evaluate_submission). Spectra are built from the fragments biohack.library2 predicts for each
 molecule, so the identities hold together end to end. Docking scores and poses are made up
 and labelled as such. Swap in real results with `python -m app.assemble`.
 """
@@ -223,12 +225,122 @@ def read_back(truth: dict, d: dict, rng: random.Random) -> dict:
 
 # --------------------------------------------------------------------------- the run
 
+# --------------------------------------------------------------------------- after the libraries
+
+PIPELINE_PATHS = """
+import biohack.__main__ as p
+from pathlib import Path
+R = Path({run!r})
+p.EXTRACTED, p.SPECTRA = R / "extracted", R / "spectra.mgf"
+p.LIBRARY1_CSV, p.LIBRARY2_CSV = R / "ids_library1.csv", R / "ids_library2.csv"
+p.STRUCTURES, p.SOURCES = R / "structures.csv", R / "structures_sources.csv"
+p.LIGANDS, p.LIGAND_MAP = R / "docking_handoff" / "ligands.csv", R / "docking_handoff" / "ligand_map.csv"
+"""
+
+
+def downstream(run: Path, data: Path, rng: random.Random) -> None:
+    """Everything after Library 1 and 2, in the files and formats the real pipeline (python -m biohack) writes.
+
+    The merge (stage 4), the ligand map (stage 5), the pick layering (stage 7) and the evaluation
+    (stage 8) are the team's own code, pointed at this run. Only docking (stage 6) is made up: Vina
+    needs Modal, so scores are random and poses are the molecule placed at the pocket centre.
+    """
+    import biohack.__main__ as pipeline
+    from biohack import dock
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    py = sys.executable
+    log("merge and ligand map (biohack.__main__ stages 4 and 5)")
+    subprocess.run([py, "-c", PIPELINE_PATHS.format(run=str(run)) + "p.stage_merge(p.DEFAULT_THRESHOLD); p.stage_ligands()"],
+                   check=True, stdout=subprocess.DEVNULL)
+
+    log("docking scores and poses (made up, in modal_dock's columns)")
+    pockets = {int(r["target_id"]): r for r in csv.DictReader((data / "proteins" / "pockets.csv").open())}
+    shortlist = dock.build_shortlist(dock.load_structures(run / "structures.csv"))
+    rows, picks = [], {}
+    for target_id in sorted(pockets):
+        c = [float(pockets[target_id][k]) for k in ("centre_x", "centre_y", "centre_z")]
+        scored = []
+        for cand in shortlist.kept:
+            fast = round(rng.uniform(-9.5, -4.0), 2) if rng.random() > 0.01 else None
+            scored.append([cand, fast, None])
+        scored.sort(key=lambda x: (x[1] is None, x[1] or 0.0))
+        for item in scored[:8]:                                  # the best few are re-docked harder, as modal_dock does
+            if item[1] is not None:
+                item[2] = round(item[1] - rng.uniform(0.0, 1.4), 2)
+        best = lambda x: x[2] if x[2] is not None else x[1]
+        scored.sort(key=lambda x: (best(x) is None, best(x) or 0.0))
+        top = [x for x in scored if best(x) is not None][: dock.MAX_PICKS_PER_TARGET]
+        picks[target_id] = [x[0].spectrum_id for x in top]
+        blocks = []
+        for cand, fast, refined in top:
+            mol = Chem.AddHs(Chem.MolFromSmiles(cand.smiles))
+            AllChem.EmbedMolecule(mol, randomSeed=7 + target_id); AllChem.MMFFOptimizeMolecule(mol)
+            mol = Chem.RemoveHs(mol)
+            conf = mol.GetConformer()
+            pos = [conf.GetAtomPosition(i) for i in range(mol.GetNumAtoms())]
+            mid = [sum(q[k] for q in pos) / len(pos) for k in range(3)]
+            th = rng.uniform(0, 2 * math.pi)
+            for i, q in enumerate(pos):
+                x, y, z = q.x - mid[0], q.y - mid[1], q.z - mid[2]
+                conf.SetAtomPosition(i, (x * math.cos(th) - z * math.sin(th) + c[0], y + c[1], x * math.sin(th) + z * math.cos(th) + c[2]))
+            blocks.append(dock.mol_to_sdf_block(mol, {
+                "spectrum_id": cand.spectrum_id, "ligand_id": cand.ligand_id, "target_id": target_id,
+                "vina_score_kcal_per_mol": f"{best([cand, fast, refined]):.2f}", "exhaustiveness": 32,
+                "smiles": cand.smiles, "note": "synthetic placeholder: placed at the pocket centre, not docked"}))
+        dock.write_poses_sdf(run / "docking_results" / "poses" / f"target_{target_id}.sdf", blocks)
+        rank_of = {x[0].ligand_id: i for i, x in enumerate(top, 1)}
+        for cand, fast, refined in scored:
+            b, rank = best([cand, fast, refined]), rank_of.get(cand.ligand_id)
+            rows.append({"spectrum_id": cand.spectrum_id, "target_id": target_id,
+                         "score": "" if b is None else f"{b:.2f}",
+                         "pose_file": f"poses/target_{target_id}.sdf" if rank else "",
+                         "ligand_id": cand.ligand_id, "smiles": cand.smiles,
+                         "molecular_weight": f"{cand.molecular_weight:.1f}", "rank_in_target": rank or "",
+                         "fast_score": "" if fast is None else f"{fast:.2f}",
+                         "refined_score": "" if refined is None else f"{refined:.2f}",
+                         "exhaustiveness": 32 if refined is not None else 8,
+                         "all_spectrum_ids": ";".join(cand.spectrum_ids),
+                         "error": "" if b is not None else "ligand prep: synthetic failure"})
+    dock.write_docking_csv(run / "docking.csv", rows)
+    dock.write_targets_csv(run / "docking_results" / "targets.csv", picks)
+
+    # stage 7: one hand pick on top, to show how manual_picks.csv appears, then the targets and poses
+    manual_sid = picks[3][-1] if len(picks.get(3, [])) == 3 else None
+    manual = {3: {1: manual_sid}} if manual_sid else None
+    if manual:
+        with (run / "manual_picks.csv").open("w", newline="") as fh:
+            w = csv.writer(fh); w.writerow(["target_id", "spectrum_id", "rank", "reason"])
+            w.writerow([3, manual_sid, 1, "Synthetic example of a hand pick: moved up from rank 3"])
+    dock.write_targets_csv(run / "targets.csv", pipeline.layer_picks(picks, manual))
+    if (run / "poses").exists():
+        shutil.rmtree(run / "poses")
+    shutil.copytree(run / "docking_results" / "poses", run / "poses")
+
+    log("evaluation (biohack.evaluate_submission)")
+    (run / "evaluation").mkdir(exist_ok=True)
+    report = subprocess.run([py, "-m", "biohack.evaluate_submission", "--extracted", str(run / "extracted"),
+                             "--structures", str(run / "structures.csv"), "--targets", str(run / "targets.csv"),
+                             "--ligand-map", str(run / "docking_handoff" / "ligand_map.csv"),
+                             "--docking-manifest", str(run / "docking_handoff" / "ligands.csv"),
+                             "--docking-results", str(run / "docking.csv"),
+                             "--handoff-audit", str(run / "evaluation" / "binder_handoff_audit.csv")],
+                            capture_output=True, text=True)
+    (run / "evaluation" / "report.txt").write_text(report.stdout + report.stderr)
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--images", type=int, default=150)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--downstream", type=Path, metavar="RUN", help="only redo the steps after Library 1 and 2 on an existing synthetic run")
     a = ap.parse_args(argv)
     rng = random.Random(a.seed)
+    if a.downstream:
+        downstream(a.downstream, Path(json.loads((a.downstream / "run.json").read_text())["data"]), rng)
+        log(f"done: {a.downstream}")
+        return
     t0 = time.time()
     if ROOT.exists():
         shutil.rmtree(ROOT)
@@ -336,50 +448,13 @@ def main(argv=None) -> None:
     subprocess.run([py, "-m", "biohack.library2", "--extracted", str(run / "extracted"), "--candidates", str(data / "candidates" / "candidates.csv"),
                     "--output", str(run / "ids_library2.csv")], check=True, stdout=subprocess.DEVNULL)
 
-    # structures.csv: Library 1 above a cosine of 0.6, else Library 2's best, as the merge step would
-    l1 = {r["spectrum_id"]: r for r in csv.DictReader((run / "ids_library1.csv").open()) if r.get("smiles")}
-    l2 = {r["spectrum_id"]: r for r in csv.DictReader((run / "ids_library2.csv").open()) if r.get("smiles")}
-    named = {}
-    with (run / "structures.csv").open("w", newline="") as fh:
-        w = csv.writer(fh); w.writerow(["spectrum_id", "smiles", "inchikey14"])
-        for sid in sorted(truth_all):
-            r = l1.get(sid) if l1.get(sid) and float(l1[sid]["score"] or 0) >= 0.6 else l2.get(sid)
-            if r:
-                named[sid] = r
-            w.writerow([sid, r["smiles"] if r else "", r["inchikey14"] if r else ""])
-
-    # binders: three ranked picks per protein, made-up docking scores, a pose for each rank-1 pick
-    log("binders, docking scores and poses (made up)")
-    from rdkit.Chem import AllChem
-    picks_pool = sorted(named)
-    rng.shuffle(picks_pool)
-    with (run / "targets.csv").open("w", newline="") as ft, (run / "docking.csv").open("w", newline="") as fd:
-        wt, wd = csv.writer(ft), csv.writer(fd)
-        wt.writerow(["target_id", "spectrum_id", "rank"]); wd.writerow(["target_id", "spectrum_id", "score"])
-        for n, (target, _, _) in enumerate(PROTEINS):
-            chosen = picks_pool[n * 3:(n + 1) * 3]
-            scores = sorted(round(rng.uniform(-11, -5.5), 1) for _ in chosen)
-            for rank, (sid, sc) in enumerate(zip(chosen, scores), 1):
-                wt.writerow([target.replace("target_", ""), sid, rank]); wd.writerow([target.replace("target_", ""), sid, sc])
-            if chosen:
-                mol = Chem.AddHs(Chem.MolFromSmiles(named[chosen[0]]["smiles"]))
-                AllChem.EmbedMolecule(mol, randomSeed=a.seed + n); AllChem.MMFFOptimizeMolecule(mol)
-                mol = Chem.RemoveHs(mol)
-                conf, c = mol.GetConformer(), pockets[target]["centre"]
-                pos = [conf.GetAtomPosition(i) for i in range(mol.GetNumAtoms())]
-                mid = [sum(p[k2] for p in pos) / len(pos) for k2 in range(3)]
-                th = rng.uniform(0, 2 * math.pi)
-                for i, p in enumerate(pos):
-                    x, y, z = p.x - mid[0], p.y - mid[1], p.z - mid[2]
-                    conf.SetAtomPosition(i, (x * math.cos(th) - z * math.sin(th) + c[0], y + c[1], x * math.sin(th) + z * math.cos(th) + c[2]))
-                mol.SetProp("_Name", f"{chosen[0]} placed in {target} (synthetic, not docked)")
-                Chem.MolToMolFile(mol, str(run / "poses" / f"{target}.sdf"))
+    downstream(run, data, rng)
 
     (run / "run.json").write_text(json.dumps({"images": str(images), "source": "synthetic", "synthetic": True,
                                                "data": str(data), "cache": str(ROOT / "library_fast.pkl"),
                                                "proteins": {t: p["pdb"] for t, p in pockets.items()}}, indent=1))
     (run / "log.txt").write_text(f"Synthetic placeholder run, seed {a.seed}, {a.images} images, {n_panels} spectra, built in {time.time() - t0:.0f} s\n")
-    log(f"done: {run} ({a.images} images, {n_panels} spectra, {len(l1)} named by Library 1, {len(l2)} by Library 2, {time.time() - t0:.0f} s)")
+    log(f"done: {run} ({a.images} images, {n_panels} spectra, {time.time() - t0:.0f} s)")
 
 
 if __name__ == "__main__":

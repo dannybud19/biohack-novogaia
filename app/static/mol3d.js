@@ -79,13 +79,18 @@
       const [x, y, z] = s.pocket.centre, [w, h, d] = s.pocket.size;
       v.addBox({ center: { x, y, z }, dimensions: { w, h, d }, color: "#c9c2b8", wireframe: true, opacity: 0.5 });
     }
-    if (s.pose) {
-      const pose = await fetch(`/api/pose/${s.target}.sdf`);
-      if (pose.ok) {
-        const m = v.addModel(await pose.text(), "sdf");
-        v.setStyle({ model: m }, { stick: { radius: 0.22, colorscheme: ELEM }, sphere: { scale: 0.25, colorscheme: ELEM } });
+    let poseModel = null;
+    const showPose = async (id) => {             // one docked pose per pick, chosen by spectrum id
+      if (poseModel) { v.removeModel(poseModel); poseModel = null; }
+      const res = await fetch(`/api/pose/${s.target}.sdf${id ? `?id=${encodeURIComponent(id)}` : ""}`);
+      if (res.ok) {
+        poseModel = v.addModel(await res.text(), "sdf");
+        v.setStyle({ model: poseModel }, { stick: { radius: 0.22, colorscheme: ELEM }, sphere: { scale: 0.25, colorscheme: ELEM } });
       }
-    }
+      v.render();
+      return !!poseModel;
+    };
+    if (s.pose) await showPose(s.pose.id);
     paint();
 
     if (interactive) {
@@ -103,6 +108,7 @@
       viewer: v,
       setColour(c) { colour = c; paint(); },
       setStyle(st) { style = st; paint(); },
+      showPose,
       focusPocket() { if (pocketSet.size) { v.zoomTo(pocketSel, 600); } },
       focusResidue(chain, resi) {
         const sel = chain ? { chain, resi } : { resi };

@@ -354,27 +354,75 @@ def molecules() -> list[dict]:
                 "n_window": fnum(r.get("n_candidates_in_mass_window")),
                 "candidate_id": r.get("candidate_id", ""),
             })
+    submitted = {r["spectrum_id"]: r for r in read_csv(run_path("structures.csv"))}
+    merged = merge_sources()
     rows = []
     for sid, cands in groups.items():
         cands.sort(key=lambda c: (c["source"] != "Library 1", -(c["score"] or 0)))   # measured match first
-        rows.append({"id": sid, "candidates": cands})
+        sub, how = submitted.get(sid), merged.get(sid, {})
+        if sub is not None:                     # the merge's choice goes first, as structures.csv has it
+            key, smi = sub.get("inchikey14", ""), sub.get("smiles", "")
+            want = "Library 2" if how.get("source") == "library2" else "Library 1"
+            hit = next((c for c in cands if c["source"] == want and ((key and c["inchikey14"] == key) or (smi and c["smiles"] == smi))), None) \
+                or next((c for c in cands if (key and c["inchikey14"] == key) or (smi and c["smiles"] == smi)), None)
+            for c in cands:
+                c["submitted"] = c is hit
+            if hit:
+                cands.remove(hit); cands.insert(0, hit)
+        rows.append({"id": sid, "candidates": cands, "submitted": bool(sub and sub.get("smiles")) if submitted else True,
+                     "merge": how.get("source") or ("" if not submitted else ("library1" if sub and sub.get("smiles") else "none")),
+                     "merge_score": fnum(how.get("score"))})
     rows.sort(key=lambda r: r["id"])
     return rows
 
 
+def merge_sources() -> dict[str, dict]:
+    """structures_sources.csv from the merge: which library each submitted structure came from."""
+    return {r["spectrum_id"]: r for r in read_csv(run_path("structures_sources.csv"))}
+
+
+def tid(t) -> str:
+    t = str(t or "")
+    return t if t.startswith("target_") else f"target_{t}"
+
+
+def manual_picks() -> dict:
+    """manual_picks.csv (target_id, spectrum_id, rank, reason): picks a person made, which docking fills around."""
+    path = run_path("manual_picks.csv")
+    if not (path and path.exists()) and not (is_synthetic() or is_example()):
+        path = Path("src/biohack/manual_picks.csv")
+    return {(tid(r.get("target_id")), r.get("spectrum_id", "")): r.get("reason") or "" for r in read_csv(path)}
+
+
+def handoff_audit() -> dict:
+    """evaluation/binder_handoff_audit.csv from biohack.evaluate_submission: each pick traced back to its docking row."""
+    return {(tid(r.get("target_id")), r.get("spectrum_id", "")): {"status": r.get("status", ""), "reason": r.get("reason", "")}
+            for r in read_csv(run_path("evaluation/binder_handoff_audit.csv"))}
+
+
 def binding() -> dict:
     src = run_path("targets.csv")
-    if not (src and src.exists()):
+    if not (src and src.exists()) and not (is_synthetic() or is_example()):
         src = CFG["submission"] / "targets.csv"
     rows = read_csv(src)
+    dock, per = docking()
+    hand, audit = manual_picks(), handoff_audit()
     targets = {f"target_{n}": [] for n in range(1, 6)}
     for r in rows:
-        t = str(r.get("target_id", ""))
-        t = t if t.startswith("target_") else f"target_{t}"
-        targets.setdefault(t, []).append({"spectrum_id": r.get("spectrum_id", ""), "rank": r.get("rank", "")})
+        t, sid = tid(r.get("target_id")), r.get("spectrum_id", "")
+        d = dock.get((t, sid)) or {}
+        targets.setdefault(t, []).append({"spectrum_id": sid, "rank": r.get("rank", ""), "score": d.get("score"),
+                                          "manual": (t, sid) in hand, "reason": hand.get((t, sid), ""),
+                                          "audit": audit.get((t, sid))})
     for v in targets.values():
         v.sort(key=lambda r: str(r["rank"]))
-    return {"source": str(src), "has_rows": bool(rows), "targets": [{"id": k, "picks": v} for k, v in targets.items()]}
+    out = []
+    for k, v in targets.items():
+        s = per.get(k) or {}
+        out.append({"id": k, "picks": v, "scored": s.get("scored", 0), "failed": s.get("failed", 0),
+                    "best": s.get("best"), "shortlist": s.get("shortlist", [])})
+    return {"source": str(src) if src else "", "has_rows": bool(rows), "docked": bool(dock),
+            "manual": len(hand), "targets": out}
 
 
 def load_reviews() -> dict[str, dict]:
@@ -644,21 +692,45 @@ def ligand3d(smiles: str) -> dict | None:
 
 
 def pose_path(target: str) -> Path | None:
-    for d in (run_path("poses"), CFG["submission"] / "poses"):
+    dirs = [run_path("poses")] + ([] if is_synthetic() or is_example() else [CFG["submission"] / "poses"])
+    for d in dirs:
         if d and (d / f"{target}.sdf").exists():
             return d / f"{target}.sdf"
     return None
 
 
-def pose(target: str) -> dict | None:
-    """The docked binder, in the protein's frame, when docking has written one."""
+def pose_blocks(target: str) -> list[tuple[str, str]]:
+    """(spectrum_id, SDF record) for each pose in poses/target_<n>.sdf. Docking writes one per pick, best first."""
     path = pose_path(target)
     if not path:
+        return []
+    out = []
+    for rec in path.read_text().split("$$$$"):
+        if not rec.strip():
+            continue
+        m = re.search(r">\s*<spectrum_id>[^\n]*\n([^\n]+)", rec)
+        sid = m.group(1).strip() if m else rec.lstrip("\n").splitlines()[0].split()[0] if rec.strip() else ""
+        out.append((sid, rec.strip("\n") + "\n$$$$\n"))
+    return out
+
+
+def pose_sdf(target: str, sid: str = "") -> str | None:
+    blocks = pose_blocks(target)
+    if not blocks:
         return None
+    return next((b for s, b in blocks if s == sid), None) if sid else blocks[0][1]
+
+
+def pose(target: str, sid: str = "") -> dict | None:
+    """The docked binder, in the protein's frame, when docking has written one."""
+    text = pose_sdf(target, sid)
+    if not text:
+        return None
+    sid = sid or pose_blocks(target)[0][0]
     from rdkit import Chem, RDLogger
     RDLogger.DisableLog("rdApp.*")
-    mol = next((m for m in Chem.SDMolSupplier(str(path)) if m is not None), None)
-    return {**mol3d(mol), "source": str(path)} if mol else None
+    mol = Chem.MolFromMolBlock(text.split("$$$$")[0])
+    return {**mol3d(mol), "source": str(pose_path(target)), "id": sid, "ids": [s for s, _ in pose_blocks(target)]} if mol else None
 
 
 def structure_svg(smiles: str) -> str | None:
@@ -678,29 +750,81 @@ def structure_svg(smiles: str) -> str | None:
     return d.GetDrawingText()
 
 
-def docking_scores() -> dict:
-    """Docking output, when docking has run: a CSV with target_id, spectrum_id and score columns."""
-    found = {}
-    for path in (run_path("docking.csv"), Path("outputs/docking.csv")):
-        for r in read_csv(path):
-            t = str(r.get("target_id", ""))
-            t = t if t.startswith("target_") else f"target_{t}"
-            score = fnum(r.get("score") or r.get("docking_score") or r.get("vina_score"))
-            if score is not None:
-                found[(t, r.get("spectrum_id", ""))] = {"score": score, "source": str(path)}
-        if found:
-            break
-    return found
+def docking() -> tuple[dict, dict]:
+    """docking.csv: every molecule-target pair docking scored (modal_dock's columns; target_id, spectrum_id, score at least).
+
+    Returns ({(target, spectrum id): row}, {target: summary}). A molecule proposed by several spectra
+    is docked once; its row is found under each of them through all_spectrum_ids."""
+    path = run_path("docking.csv")
+    if not (path and path.exists()) and not (is_synthetic() or is_example()):
+        path = Path("outputs/docking.csv")
+    key = ("docking", str(path), path.stat().st_mtime if path and path.exists() else 0)
+    if key in MEMO:
+        return MEMO[key]
+    found, per = {}, {}
+    for r in read_csv(path):
+        t = tid(r.get("target_id"))
+        row = {"target": t, "spectrum_id": r.get("spectrum_id", ""),
+               "score": fnum(r.get("score") or r.get("docking_score") or r.get("vina_score")),
+               "fast": fnum(r.get("fast_score")), "refined": fnum(r.get("refined_score")),
+               "exhaustiveness": fnum(r.get("exhaustiveness")), "ligand_id": r.get("ligand_id", ""),
+               "smiles": r.get("smiles", ""), "weight": fnum(r.get("molecular_weight")),
+               "rank": r.get("rank_in_target", ""), "pose_file": r.get("pose_file", ""),
+               "spectra": [x for x in (r.get("all_spectrum_ids") or "").split(";") if x] or [r.get("spectrum_id", "")],
+               "error": r.get("error", "")}
+        s = per.setdefault(t, {"scored": 0, "failed": 0, "rows": []})
+        if row["score"] is None:
+            s["failed"] += 1
+        else:
+            s["scored"] += 1
+            s["rows"].append(row)
+        for sid in row["spectra"]:
+            found.setdefault((t, sid), row)
+    for t, s in per.items():
+        s["rows"].sort(key=lambda x: x["score"])
+        for i, x in enumerate(s["rows"], 1):
+            x["position"] = i
+        s["best"] = s["rows"][0]["score"] if s["rows"] else None
+        s["shortlist"] = [{k: x[k] for k in ("spectrum_id", "score", "smiles", "rank", "weight", "position")} for x in s["rows"][:8]]
+        del s["rows"]
+    MEMO[key] = (found, per)
+    return found, per
+
+
+def evaluation() -> dict:
+    """What biohack.evaluate_submission said about this run, if it ran: its report and the binder trace counts."""
+    rep = run_path("evaluation/report.txt")
+    lines = [l for l in rep.read_text().splitlines() if l.strip()] if rep and rep.exists() else []
+    audit = handoff_audit()
+    counts: dict = {}
+    for a in audit.values():
+        counts[a["status"]] = counts.get(a["status"], 0) + 1
+    reasons = sorted({a["reason"] for a in audit.values() if a["status"] != "verified" and a["reason"]})
+    return {"report": lines, "audit": counts, "reasons": reasons, "ran": bool(lines or audit)}
+
+
+MERGE_LABEL = {"library1": "Library 1, above the merge threshold", "library2": "Library 2, as Library 1 was unsure",
+               "library1_guess": "Library 1's best guess, below the merge threshold", "none": "nothing submitted"}
 
 
 def evidence(target: str, sid: str) -> dict:
     mol = next((m for m in molecules() if m["id"] == sid), None)
     found = find_panel(sid)
-    dock = docking_scores().get((target, sid))
+    dock_rows, per = docking()
+    dock = dock_rows.get((target, sid))
+    hand, audit = manual_picks(), handoff_audit().get((target, sid))
+    pick = next((p for p in (read_csv(run_path("targets.csv")) if run_path("targets.csv") else [])
+                 if tid(p.get("target_id")) == target and p.get("spectrum_id") == sid), None)
     out = {"target": target, "id": sid, "image": found[0] if found else None,
            "n_peaks": len(found[3].get("peaks") or []) if found else 0,
            "header": (found[3].get("header") or {}) if found else {},
-           "molecule": mol["candidates"][0] if mol else None, "docking": dock, "lib1": None, "lib2": None}
+           "molecule": mol["candidates"][0] if mol else None, "docking": dock, "lib1": None, "lib2": None,
+           "merge": {"source": mol["merge"], "label": MERGE_LABEL.get(mol["merge"], ""), "score": mol["merge_score"]} if mol else None,
+           "alternatives": [c for c in mol["candidates"][1:4]] if mol else [],
+           "scored_in_pocket": (per.get(target) or {}).get("scored", 0),
+           "rank": pick.get("rank") if pick else None,
+           "manual": (target, sid) in hand, "reason": hand.get((target, sid), ""), "audit": audit,
+           "has_pose": bool(pose_sdf(target, sid)), "synthetic": is_synthetic()}
     unknown = []
     if not found:
         unknown.append("This spectrum isn't in the run's extracted files.")
@@ -710,13 +834,24 @@ def evidence(target: str, sid: str) -> dict:
         out["lib1"] = view_lib1(sid)
         if out["lib1"].get("library") is None:
             unknown.append(out["lib1"].get("reason") or "The library spectrum couldn't be drawn.")
+        if mol["merge"] == "library1_guess":
+            unknown.append("Library 1's match is below the merge threshold and Library 2 had nothing better, so this is a guess.")
     elif out["molecule"]["source"] == "Library 2":
         out["lib2"] = view_lib2(sid)
         unknown.append("Named from predicted fragments, not a measured spectrum. No reference spectrum of this molecule was compared.")
     else:
         unknown.append("Taken from the example's answer key. No library search ran.")
     if dock is None:
-        unknown.append("No docking score yet, so the binding claim rests on the targets file alone.")
+        unknown.append("No docking score for this spectrum in this pocket, so the binding claim rests on the targets file alone."
+                       if out["manual"] else "No docking score yet, so the binding claim rests on the targets file alone.")
+    elif dock.get("error"):
+        unknown.append(f"Docking reported an error: {dock['error'][:160]}")
+    if dock and not out["has_pose"]:
+        unknown.append("Docking scored this molecule but kept no pose for it.")
+    if out["synthetic"] and dock:
+        unknown.append("Synthetic placeholder: the docking scores are random and the pose is the molecule placed at the pocket centre.")
+    if audit and audit["status"] != "verified":
+        unknown.append(f"The evaluator couldn't fully trace this pick ({audit['status']}: {audit['reason']}).")
     if found and not (found[3].get("header") or {}).get("PEPMASS"):
         unknown.append("No precursor mass was read from the image, so the molecular mass isn't confirmed.")
     unknown.append("Stereochemistry can't be told apart by MS/MS; isomers that fragment alike remain possible.")
@@ -725,7 +860,8 @@ def evidence(target: str, sid: str) -> dict:
 
 
 def export_checks() -> list[dict]:
-    sub, checks = CFG["submission"], []
+    rd = CFG["run_dir"]
+    sub, checks = (rd if rd and (rd / "structures.csv").exists() else CFG["submission"]), []
     mgf = sub / "spectra.mgf"
     titles = [l[6:].strip() for l in mgf.read_text().splitlines() if l.startswith("TITLE=")] if mgf.exists() else []
     bad = [t for t in titles if not TITLE_RE.match(t)]
@@ -740,6 +876,9 @@ def export_checks() -> list[dict]:
     over = [k for k, v in per.items() if len(v) > 3]
     checks.append({"name": "targets.csv", "ok": bool(t) and not over,
                    "detail": (f"{len(per)} proteins, {len(t)} picks" + (f", more than 3 for {', '.join(over)}" if over else "")) if t else "no picks yet"})
+    poses = sorted((sub / "poses").glob("target_*.sdf")) if (sub / "poses").is_dir() else []
+    n_poses = sum(len(pose_blocks(f.stem)) for f in poses) if sub == rd else len(poses)
+    checks.append({"name": "poses/", "ok": bool(poses), "detail": f"{len(poses)} proteins, {n_poses} poses" if poses else "no poses yet (optional)"})
     return checks
 
 
@@ -818,7 +957,9 @@ def run_stats() -> dict:
             "with_peaks": sum(bool(x[3].get("peaks")) for x in panels),
             "peaks": sum(len(x[3].get("peaks") or []) for x in panels),
             "lib1": len([r for r in read_csv(run_path("ids_library1.csv")) if r.get("smiles") or r.get("inchikey14")]),
-            "lib2": len([r for r in read_csv(run_path("ids_library2.csv")) if r.get("smiles") or r.get("inchikey14")])}
+            "lib2": len([r for r in read_csv(run_path("ids_library2.csv")) if r.get("smiles") or r.get("inchikey14")]),
+            "merge": {k: sum(1 for r in merge_sources().values() if r.get("source") == k) for k in ("library1", "library2", "library1_guess", "none")},
+            "docked_molecules": len({r["ligand_id"] or r["smiles"] for r in docking()[0].values()})}
 
 
 # --------------------------------------------------------------------------- pipeline
@@ -894,8 +1035,22 @@ def run_real() -> None:
                    "--output", str(rd / "ids_library2.csv")]):
             return fail(2, "Library 2 stopped with an error. The log has the details.")
         stage_set(2, status="done", done=panels)
+    finish_run(rd)
     with LOCK:
         RUN["state"] = "done"
+
+
+def finish_run(rd: Path) -> None:
+    """The pipeline's merge and ligand map (biohack.__main__ stages 4 and 5), pointed at this run.
+
+    Docking needs Modal, so it is not run from here: binders appear once its results are
+    gathered with python -m app.assemble."""
+    if not (rd / "ids_library1.csv").exists() and not (rd / "ids_library2.csv").exists():
+        return
+    from app.synth import PIPELINE_PATHS
+    log("Merging: Library 1 above the threshold, else Library 2 (biohack.__main__)")
+    if stream([sys.executable, "-c", PIPELINE_PATHS.format(run=str(rd)) + "p.stage_merge(p.DEFAULT_THRESHOLD); p.stage_ligands()"]):
+        log("The merge stopped with an error; structures.csv was not written.")
 
 
 def parse_mgf(path: Path) -> list[dict]:
@@ -1116,13 +1271,8 @@ class Handler(BaseHTTPRequestHandler):
             text = protein_pdb(Path(path).stem)
             return self._send(text.encode(), "text/plain; charset=utf-8") if text else self._send(b"", "text/plain", 404)
         if path.startswith("/api/pose/") and path.endswith(".sdf"):
-            f = pose_path(Path(path).stem)
-            if not f:
-                return self._send(b"", "text/plain", 404)
-            text = f.read_text().rstrip()
-            if "$$$$" not in text:                  # a bare molfile; 3Dmol's SDF reader wants the record end
-                text += "\n$$$$"
-            return self._send((text + "\n").encode(), "text/plain")
+            text = pose_sdf(Path(path).stem, arg("id") or "")       # one record: the pose for that pick
+            return self._send(text.encode(), "text/plain") if text else self._send(b"", "text/plain", 404)
         if path == "/api/ligand.sdf":
             text = ligand_sdf(arg("smiles") or "")
             return self._send((text.rstrip() + "\n$$$$\n").encode(), "text/plain") if text else self._send(b"", "text/plain", 404)
@@ -1136,7 +1286,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/protein/"):
             t = path.rsplit("/", 1)[1]
             d = protein(t)
-            return self._json({**d, "pose": pose(t)} if d else {"error": f"No structure for {t} under {CFG['data']}/proteins/."})
+            return self._json({**d, "pose": pose(t, arg("id") or "")} if d else {"error": f"No structure for {t} under {CFG['data']}/proteins/."})
         if path == "/api/ligand3d":
             d = ligand3d(arg("smiles") or "")
             return self._json(d or {"error": "Couldn't build 3D coordinates for that SMILES."})
@@ -1151,7 +1301,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/results":
             return self._json({"example": is_example(), "synthetic": is_synthetic(), "proteins_from": run_meta().get("proteins"), "run_dir": str(CFG["run_dir"] or ""),
                                "stats": run_stats(), "molecules": molecules(), "binding": binding(),
-                               "checks": export_checks(), "accuracy": accuracy()})
+                               "checks": export_checks(), "accuracy": accuracy(), "evaluation": evaluation()})
         self._send(b"not found", "text/plain", 404)
 
     def do_POST(self):
