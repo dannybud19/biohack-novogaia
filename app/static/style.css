@@ -80,7 +80,7 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 /* hero: a protein in breathing contour lines */
 .hero3 { position: relative; width: 100vw; margin-left: calc(50% - 50vw); height: max(680px, calc(100vh - 72px)); overflow: hidden; margin-top: -8px; }
 .hero3 .rings { position: absolute; inset: 0; width: 100%; height: 100%; }
-.hero-mol { position: absolute; left: 58%; top: 60%; width: min(820px, 66vw); height: min(700px, 76vh); transform: translate(-50%, -50%); cursor: grab; z-index: 2; touch-action: none; }
+.hero-mol { will-change: opacity; position: absolute; left: calc(58% - min(410px, 33vw)); top: calc(60% - min(350px, 38vh)); width: min(820px, 66vw); height: min(700px, 76vh); cursor: grab; z-index: 2; touch-action: none; }
 .hero-mol:active { cursor: grabbing; }
 .hero-mol canvas { filter: brightness(1.1) saturate(1.08); }
 .hero-mol::before { content: ""; position: absolute; inset: 16% 20%; border-radius: 46% 54% 50% 50%; filter: blur(38px); opacity: .55; pointer-events: none;
@@ -99,8 +99,10 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 .beats li i { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: var(--line); }
 .beats li s { display: block; height: 100%; width: 0; background: var(--ink); }
 .beats li.on { color: var(--ink); }
+.hero3 .morph { position: absolute; left: 0; top: 0; z-index: 2; pointer-events: none; }
 .hero3 .story { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; overflow: visible; }
 .story .s-axis { stroke: var(--ash); stroke-width: 1; }
+.story .s-axis, .story .s-scan, .story .s-formula { opacity: 0; }   /* until the first frame places them */
 .story .s-scan { stroke: var(--leaf); stroke-width: 1; stroke-dasharray: 2 3; }
 .story .s-bar { stroke: var(--ink); stroke-width: 2.4; stroke-linecap: round; }
 .story .s-mz { font: 500 10px var(--mono); fill: var(--smoke); text-anchor: middle; }
@@ -109,7 +111,7 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 .story .s-het { fill: var(--eggshell); }
 .story .s-el { font: 600 13px var(--sans); fill: #4a63e8; text-anchor: middle; dominant-baseline: central; }
 .story .s-formula { font: 300 20px var(--display); fill: var(--ink); text-anchor: middle; }
-.story .s-lead { fill: none; stroke: var(--ink); stroke-width: 1; stroke-dasharray: 1; stroke-dashoffset: 1; }
+.story .s-lead { fill: none; stroke: #ff6a3d; stroke-width: 1; stroke-dasharray: 1; stroke-dashoffset: 1; }
 .story .s-dot, .story .s-halo { transform-box: fill-box; transform-origin: center; transform: scale(0); }
 .story .s-dot { fill: #ff6a3d; stroke: var(--eggshell); stroke-width: 2; }
 .story .s-halo { fill: #ff6a3d; opacity: 0; }

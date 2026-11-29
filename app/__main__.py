@@ -540,21 +540,44 @@ def hero() -> list[dict]:
     return out
 
 
-def hero_story() -> dict:
-    """The start page's loop: a spectrum, the molecule it names, and where that molecule sits in a protein.
-    All from PDB 3PTB (trypsin with benzamidine bound, public domain), so nothing here comes from data/."""
-    if "story" in MEMO:
-        return MEMO["story"]
+# the start page cycles through these public complexes (RCSB PDB, public domain); none is a challenge target
+HERO = [
+    ("3PTB", "trypsin", "BEN", "benzamidine", "NC(=N)c1ccccc1"),
+    ("1STP", "streptavidin", "BTN", "biotin", "OC(=O)CCCC[C@@H]1SC[C@@H]2NC(=O)N[C@H]12"),
+    ("3HS4", "carbonic anhydrase II", "AZM", "acetazolamide", "CC(=O)Nc1nnc(s1)S(N)(=O)=O"),
+    ("1HSG", "HIV-1 protease", "MK1", "indinavir",
+     "CC(C)(C)NC(=O)[C@@H]1CN(Cc2cccnc2)CCN1C[C@@H](O)C[C@@H](Cc1ccccc1)C(=O)N[C@@H]1c2ccccc2C[C@@H]1O"),
+]
+HERO_DIR = Path(__file__).parent / "synthetic" / "proteins"
+
+
+def hero_pdb(pdb_id: str) -> str | None:
+    if pdb_id not in {h[0] for h in HERO}:
+        return None
+    keep = ("HELIX", "SHEET", "ATOM", "TER")
+    return "\n".join(l for l in (HERO_DIR / f"{pdb_id}.pdb").read_text().splitlines() if l.startswith(keep)) + "\nEND\n"
+
+
+def hero_story(i: int = 0) -> dict:
+    """One beat of the start page's loop: a spectrum, the molecule it names, and where that molecule sits
+    in its protein. The pose and pocket come from the crystal structure; the spectrum is biohack.library2's
+    predicted fragments with made-up heights, so the page labels it an illustration."""
+    i %= len(HERO)
+    if ("story", i) in MEMO:
+        return MEMO[("story", i)]
+    import math
     from rdkit import Chem, RDLogger
-    from rdkit.Chem import AllChem
+    from rdkit.Chem import AllChem, Descriptors
     from rdkit.Chem.rdMolDescriptors import CalcMolFormula
     RDLogger.DisableLog("rdApp.*")
-    smiles = "NC(=N)c1ccccc1"
-    lines = (Path(__file__).parent / "synthetic" / "proteins" / "3PTB.pdb").read_text().splitlines()
-    lig = [l for l in lines if l.startswith("HETATM") and l[17:20] == "BEN"]
+    pdb_id, protein, resn, name, smiles = HERO[i]
+    lines = (HERO_DIR / f"{pdb_id}.pdb").read_text().splitlines()
+    het = [l for l in lines if l.startswith("HETATM") and l[17:20] == resn and l[16] in " A"]
+    first = (het[0][21], het[0][22:26])                # one copy of the ligand
+    lig = [l for l in het if (l[21], l[22:26]) == first]
     xyz = lambda l: (float(l[30:38]), float(l[38:46]), float(l[46:54]))
     lig_xyz = [xyz(l) for l in lig]
-    near: dict = {}                                   # residue -> (name, closest approach to the ligand in Å)
+    near: dict = {}                                    # residue -> (name, closest approach to the ligand in Å)
     for l in lines:
         if l.startswith("ATOM"):
             dist = min(sum((a - b) ** 2 for a, b in zip(xyz(l), q)) for q in lig_xyz) ** 0.5
@@ -563,29 +586,39 @@ def hero_story() -> dict:
                 near[key] = (l[17:20].title(), round(dist, 2))
     pocket = sorted(near.items(), key=lambda kv: kv[1][1])
     pose = Chem.MolFromPDBBlock("\n".join(lig) + "\nEND\n", removeHs=False)
-    pose = AllChem.AssignBondOrdersFromTemplate(Chem.MolFromSmiles(smiles), pose)
+    try:
+        pose = AllChem.AssignBondOrdersFromTemplate(Chem.MolFromSmiles(smiles), pose)
+    except Exception:
+        pass                                           # keep the bonds RDKit guessed from distances
     mol = Chem.MolFromSmiles(smiles)
     Chem.Kekulize(mol, clearAromaticFlags=True)
     AllChem.Compute2DCoords(mol)
     conf = mol.GetConformer()
-    # predicted fragments from biohack.library2, plus the precursor and two textbook losses, with illustrative heights
-    peaks = {121.0760: 0.72, 104.0495: 1.0, 77.0386: 0.42, 51.0229: 0.12, 65.0386: 0.09, 91.0542: 0.14}
+    prec = Descriptors.ExactMolWt(mol) + 1.007276
+    mzs = {round(prec, 4)}
+    if any(a.GetSymbol() == "N" for a in mol.GetAtoms()):
+        mzs.add(round(prec - 17.0265, 4))
+    if any(a.GetSymbol() == "O" for a in mol.GetAtoms()):
+        mzs.add(round(prec - 18.0106, 4))
     try:
         from biohack.library2 import FRAGMENT_RULE_VERSION, _fragments
-        for f in _fragments(smiles, "[M+H]+", FRAGMENT_RULE_VERSION)["peaks"]:
-            if f["mz"] > 30:
-                peaks.setdefault(round(f["mz"], 4), 0.3)
+        frags = sorted({round(f["mz"], 4) for f in _fragments(smiles, "[M+H]+", FRAGMENT_RULE_VERSION)["peaks"] if f["mz"] > 40})
+        step = max(1, len(frags) // 6)
+        mzs.update(frags[::step][:6])
     except Exception:
         pass
-    out = {"name": "benzamidine", "protein": "trypsin", "pdb": "3PTB", "formula": CalcMolFormula(mol),
-           "peaks": sorted([mz, h] for mz, h in peaks.items()),
-           "atoms": [[round(conf.GetAtomPosition(i).x, 3), round(conf.GetAtomPosition(i).y, 3), a.GetSymbol()] for i, a in enumerate(mol.GetAtoms())],
+    height = lambda mz: 0.15 + 0.85 * (math.sin(mz * 12.9898) * 43758.5453 % 1)
+    peaks = sorted([mz, round(height(mz), 2)] for mz in mzs)
+    top = max(h for _, h in peaks)
+    peaks = [[mz, round(h / top, 2)] for mz, h in peaks]
+    out = {"i": i, "n": len(HERO), "name": name, "protein": protein, "pdb": pdb_id, "formula": CalcMolFormula(mol),
+           "peaks": peaks,
+           "atoms": [[round(conf.GetAtomPosition(k).x, 3), round(conf.GetAtomPosition(k).y, 3), a.GetSymbol()] for k, a in enumerate(mol.GetAtoms())],
            "bonds": [[b.GetBeginAtomIdx(), b.GetEndAtomIdx(), int(b.GetBondTypeAsDouble())] for b in mol.GetBonds()],
-           "centre": [round(sum(c[i] for c in lig_xyz) / len(lig_xyz), 3) for i in range(3)],
-           "pocket": [[c, r, name, dist] for (c, r), (name, dist) in pocket], "sdf": Chem.MolToMolBlock(pose) + "$$$$\n"}
-    MEMO["story"] = out
+           "centre": [round(sum(c[k] for c in lig_xyz) / len(lig_xyz), 3) for k in range(3)],
+           "pocket": [[c, r, nm, dist] for (c, r), (nm, dist) in pocket], "sdf": Chem.MolToMolBlock(pose) + "$$$$\n"}
+    MEMO[("story", i)] = out
     return out
-
 
 def mol3d(mol) -> dict:
     conf = mol.GetConformer()
@@ -1096,11 +1129,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/hero":
             return self._json(hero())
         if path == "/api/hero/story":
-            return self._json(hero_story())
-        if path == "/api/hero.pdb":                  # a public PDB entry, so the hero never shows challenge data
-            f = Path(__file__).parent / "synthetic" / "proteins" / "3PTB.pdb"
-            keep = ("HELIX", "SHEET", "ATOM", "TER")
-            return self._send(("\n".join(l for l in f.read_text().splitlines() if l.startswith(keep)) + "\nEND\n").encode(), "text/plain; charset=utf-8")
+            return self._json(hero_story(int(arg("i") or 0)))
+        if path == "/api/hero.pdb":                  # public PDB entries only, so the hero never shows challenge data
+            text = hero_pdb(arg("id") or "3PTB")
+            return self._send(text.encode(), "text/plain; charset=utf-8") if text else self._send(b"", "text/plain", 404)
         if path.startswith("/api/protein/"):
             t = path.rsplit("/", 1)[1]
             d = protein(t)

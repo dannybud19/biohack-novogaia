@@ -129,31 +129,39 @@
     return hex(WASH[i].map((v, j) => v + (WASH[i + 1][j] - v) * f));
   };
   async function hero(el, url) {
-    const res = await fetch(url);
-    if (!res.ok) return null;
     const v = viewer(el, true);
-    const model = v.addModel(await res.text(), "pdb");
-    const atoms = model.selectedAtoms({});
-    const c = atoms.reduce((m, a) => ({ x: m.x + a.x / atoms.length, y: m.y + a.y / atoms.length, z: m.z + a.z / atoms.length }), { x: 0, y: 0, z: 0 });
-    const R = Math.max(...atoms.map((a) => Math.hypot(a.x - c.x, a.y - c.y, a.z - c.z)));
-    // a smooth field fixed to the molecule: warm yellow on one side, through green, to blue on the far lobes
-    const axis = [0.55, 0.62, 0.56];
-    const tone = (a) => {
-      const dx = a.x - c.x, dy = a.y - c.y, dz = a.z - c.z, r = Math.hypot(dx, dy, dz) / R;
-      const side = ((dx * axis[0] + dy * axis[1] + dz * axis[2]) / R + 1) / 2;
-      return wash(0.08 + 0.7 * Math.pow(side, 1.6) + 0.3 * Math.pow(r, 3));
-    };
     v.enableFog(false);                                        // fog fades the far side to white
-    const map = {};                                            // an explicit colour per atom: surfaces honour a map, not a function
-    atoms.forEach((a) => (map[a.serial] = tone(a)));
-    const scheme = { prop: "serial", map };
-    const base = () => v.setStyle({ model }, { cartoon: { colorscheme: scheme, thickness: 0.55, width: 1.6 } });
-    base();                                                                                          // the ribbons carry the shape
-    v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 0.38, colorscheme: scheme }, { model }); // a coloured haze around them
     v.setViewStyle({ style: "outline", color: "#6f7d4a", width: 0.02 });
-    v.zoomTo({ model });
-    v.zoom(1.08);
-    v.render();
+    let model = null, scheme = null, lig = null;
+    const base = () => v.setStyle({ model }, { cartoon: { colorscheme: scheme, thickness: 0.55, width: 1.6 } });
+    // load (or swap in) a structure: ribbons carry the shape, a coloured haze sits around them
+    const load = async (u) => {
+      const res = await fetch(u);
+      if (!res.ok) return false;
+      const text = await res.text();
+      v.removeAllSurfaces(); v.removeAllModels(); lig = null;
+      model = v.addModel(text, "pdb");
+      const atoms = model.selectedAtoms({});
+      const c = atoms.reduce((m, a) => ({ x: m.x + a.x / atoms.length, y: m.y + a.y / atoms.length, z: m.z + a.z / atoms.length }), { x: 0, y: 0, z: 0 });
+      const R = Math.max(...atoms.map((a) => Math.hypot(a.x - c.x, a.y - c.y, a.z - c.z)));
+      // a smooth field fixed to the molecule: warm yellow on one side, through green, to blue on the far lobes
+      const axis = [0.55, 0.62, 0.56];
+      const tone = (a) => {
+        const dx = a.x - c.x, dy = a.y - c.y, dz = a.z - c.z, r = Math.hypot(dx, dy, dz) / R;
+        const side = ((dx * axis[0] + dy * axis[1] + dz * axis[2]) / R + 1) / 2;
+        return wash(0.08 + 0.7 * Math.pow(side, 1.6) + 0.3 * Math.pow(r, 3));
+      };
+      const map = {};                                          // an explicit colour per atom: surfaces honour a map, not a function
+      atoms.forEach((a) => (map[a.serial] = tone(a)));
+      scheme = { prop: "serial", map };
+      base();
+      v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 0.38, colorscheme: scheme }, { model });
+      v.zoomTo({ model });
+      v.zoom(1.08);
+      v.render();
+      return true;
+    };
+    if (!(await load(url))) return null;
     // drag to turn; the wheel stays with the page
     let drag = null, spinning = false;
     const spin = (on) => { if (reduce) return; if (on !== spinning) { v.spin(on ? "y" : false, 0.12); spinning = on; } };
@@ -166,11 +174,12 @@
     const up = () => { if (drag) { drag = null; spin(true); } };
     el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
     spin(true);
-    let lig = null;
     return {
-      viewer: v, pause() { spin(false); }, resume() { spin(true); },
+      viewer: v, load, pause() { spin(false); }, resume() { spin(true); },
       // where a point of the protein lands on screen, in window coordinates
       screenOf([x, y, z]) { const p = v.modelToScreen({ x, y, z }); return { x: p.x, y: p.y }; },
+      // where the protein's backbone lands on screen, for keeping labels clear of it
+      outline() { return model.selectedAtoms({ atom: "CA" }).map((a) => v.modelToScreen({ x: a.x, y: a.y, z: a.z })); },
       showLigand(sdf, pocket) {
         const keys = new Set(pocket.map(([c, r]) => `${c}:${r}`)), inP = (a) => keys.has(`${(a.chain || "").trim()}:${a.resi}`);
         v.setStyle({ model, predicate: inP }, { cartoon: { color: POCKET, thickness: 0.7, width: 1.8 } });

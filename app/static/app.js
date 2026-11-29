@@ -62,50 +62,88 @@ function rings(cv) {
 }
 
 // the start page's story, on a 14 s loop: peaks rise from a spectrum, their tops gather into the molecule,
-// and the molecule flies into the protein's pocket. Benzamidine in trypsin, PDB 3PTB, so the pocket is real.
+// and the molecule flies into its protein's pocket. Each loop moves on to the next public complex
+// (trypsin, streptavidin, carbonic anhydrase, HIV protease), so every pocket shown is a real one.
 const STORY_T = 14;
-function story(hero, svg, box, beats, d, ctl) {
+function story(hero, svg, box, beats, cap, first, ctl) {
   const NS = "http://www.w3.org/2000/svg";
   const mk = (tag, attrs, parent = svg) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent.appendChild(e); return e; };
   const ease = (x) => { x = Math.min(1, Math.max(0, x)); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
   const clamp = (x) => Math.min(1, Math.max(0, x));
   const lerp = (a, b, f) => a + (b - a) * f;
+  const M = window.Motion, molEl = document.getElementById("heroMol");
   svg.innerHTML = "";
   const axis = mk("line", { class: "s-axis" });
   const scan = mk("line", { class: "s-scan" });
   const lead = mk("polyline", { class: "s-lead", pathLength: 1 });
   const halo = mk("circle", { class: "s-halo", r: 20 });
   const dot = mk("circle", { class: "s-dot", r: 4.5 });
-  const bars = d.peaks.map(() => mk("line", { class: "s-bar" }));
-  const top3 = [...d.peaks.keys()].sort((a, b) => d.peaks[b][1] - d.peaks[a][1]).slice(0, 3);
-  const labels = top3.map((i) => mk("text", { class: "s-mz" }));
-  top3.forEach((i, k) => (labels[k].textContent = d.peaks[i][0].toFixed(2)));
-  const bonds = d.bonds.map(([, , o]) => [mk("line", { class: "s-bond" }), o === 2 ? mk("line", { class: "s-bond" }) : null]);
-  const atoms = d.atoms.map(([, , el]) => {
-    const g = mk("g", {});
-    mk("circle", { class: el === "C" ? "s-c" : "s-het", r: el === "C" ? 3.2 : 9 }, g);
-    if (el !== "C") { const t = mk("text", { class: "s-el" }, g); t.textContent = el; }
-    return g;
-  });
+  const g = mk("g", {});                                  // everything that depends on the molecule
   const formula = mk("text", { class: "s-formula" });
-  formula.textContent = `${d.formula}, ${d.name}`;
-  // the callout: a dot on the pocket, a leader out to clear space, three lines of label
-  const near = d.pocket.slice(0, 3).map((x) => `${x[2]}${x[1]}`);
   const label = document.createElement("div");
   label.className = "callout";
-  label.innerHTML = `<span class="tag">Binding site</span><b>Seated in ${esc(d.protein)}'s pocket</b>
-    <span>Lined by ${near.slice(0, -1).join(", ")} and ${near[near.length - 1]}, ${d.pocket.length} residues within 4.5 Å. Crystal pose from PDB ${esc(d.pdb)}.</span>`;
   hero.appendChild(label);
-  const M = window.Motion;
+  const lis = [...beats.children];
+
+  // per molecule: bars, peak labels, atoms, bonds, the label text
+  let d, bars, top3, labels, bonds, atoms, mx, my, bw, bh, lo, hi;
+  const build = (x) => {
+    d = x;
+    g.innerHTML = "";
+    g.style.visibility = "hidden";                      // until the first frame places everything
+    bars = d.peaks.map(() => mk("line", { class: "s-bar" }, g));
+    top3 = [...d.peaks.keys()].sort((a, b) => d.peaks[b][1] - d.peaks[a][1]).slice(0, 3);
+    labels = top3.map((i) => { const t = mk("text", { class: "s-mz" }, g); t.textContent = d.peaks[i][0].toFixed(2); return t; });
+    bonds = d.bonds.map(([, , o]) => [mk("line", { class: "s-bond" }, g), o === 2 ? mk("line", { class: "s-bond" }, g) : null]);
+    atoms = d.atoms.map(([, , el]) => {
+      const a = mk("g", {}, g);
+      mk("circle", { class: el === "C" ? "s-c" : "s-het", r: el === "C" ? 3.2 : 9 }, a);
+      if (el !== "C") { const t = mk("text", { class: "s-el" }, a); t.textContent = el; }
+      return a;
+    });
+    const xs = d.atoms.map((a) => a[0]), ys = d.atoms.map((a) => a[1]);
+    bw = Math.max(...xs) - Math.min(...xs) || 1; bh = Math.max(...ys) - Math.min(...ys) || 1;
+    mx = (Math.max(...xs) + Math.min(...xs)) / 2; my = (Math.max(...ys) + Math.min(...ys)) / 2;
+    const mzs = d.peaks.map((p) => p[0]);
+    lo = Math.max(0, Math.min(...mzs) - 0.08 * (Math.max(...mzs) - Math.min(...mzs)) - 10); hi = Math.max(...mzs) * 1.04 + 10;
+    formula.textContent = `${d.formula}, ${d.name}`;
+    const chains = new Set(d.pocket.map((r) => r[0])).size > 1;
+    const near = d.pocket.slice(0, 3).map((r) => `${r[2]}${r[1]}${chains ? r[0] : ""}`);
+    label.innerHTML = `<span class="tag">Binding site</span><b>Seated in ${esc(d.protein)}'s pocket</b>
+      <span>Lined by ${near.slice(0, -1).join(", ")} and ${near[near.length - 1]}, ${d.pocket.length} residues within 4.5 Å. Crystal pose from PDB ${esc(d.pdb)}.</span>`;
+    cap.textContent = `Illustration: ${d.name} in ${d.protein}, PDB ${d.pdb}, public domain`;
+  };
+  build(first);
+
+  let L = null;
+  const layout = () => {
+    const hr = hero.getBoundingClientRect(), br = box.getBoundingClientRect();
+    L = { x: br.left - hr.left, y: br.top - hr.top, w: br.width, h: br.height, hw: hr.width, hh: hr.height, left: hr.left, top: hr.top };
+    svg.setAttribute("width", hr.width); svg.setAttribute("height", hr.height);
+  };
+  layout();
+
+  // the callout: a dot on the pocket, an orange leader out to a spot the protein doesn't cover
   let calloutOn = false, breathe = null;
+  const place = () => {
+    const pts = ctl.outline().map((q) => [q.x - L.left, q.y - L.top]);
+    const w = label.offsetWidth || 300, h = label.offsetHeight || 140, pad = 18;
+    const right = (L.hw + Math.min(L.hw, 1280)) / 2 - 48;
+    const clear = (x, y) => x >= 0 && y >= 0 && x + w <= L.hw && y + h <= L.hh && !pts.some(([px, py]) => px > x - pad && px < x + w + pad && py > y - pad && py < y + h + pad);
+    const spots = [[right - w, 232], [right - w, P[1] - h / 2], [right - w, L.hh - h - 60], [L.x, L.y], [L.x, L.y + 40]];
+    for (let yy = 232; yy < L.hh - h; yy += 24) spots.push([right - w, yy]);
+    const [lx, ly] = spots.find(([x, y]) => clear(x, y)) || [L.x, L.y];
+    return [lx, ly, w];
+  };
   const callout = (on, instant) => {
     if (on === calloutOn) return;
     calloutOn = on;
     if (breathe) { breathe.stop(); breathe = null; }
     if (on) {
-      // the label sits in the clear column on the right, under the short description; the leader runs out to it
-      const right = (L.hw + Math.min(L.hw, 1280)) / 2 - 48, lx = right - 300, ly = 232, mid = ly + 58;
-      lead.setAttribute("points", `${P[0]},${P[1]} ${lx - 56},${mid} ${lx - 14},${mid}`);
+      const [lx, ly, w] = place();
+      const t = label.querySelector("b"), mid = ly + t.offsetTop + Math.min(t.offsetHeight, 32) / 2;
+      const toRight = lx > P[0], ex = toRight ? lx - 14 : lx + w + 14;
+      lead.setAttribute("points", `${P[0]},${P[1]} ${ex + (toRight ? -42 : 42)},${mid} ${ex},${mid}`);
       label.style.left = `${lx}px`; label.style.top = `${ly}px`;
       [halo, dot].forEach((c) => { c.setAttribute("cx", P[0]); c.setAttribute("cy", P[1]); });
     }
@@ -114,11 +152,9 @@ function story(hero, svg, box, beats, d, ctl) {
       halo.style.opacity = on ? 0.3 : 0; dot.style.opacity = on ? 1 : 0;
       lead.style.strokeDashoffset = on ? 0 : 1;
       [...label.children].forEach((x) => { x.style.opacity = on ? 1 : 0; x.style.transform = "none"; });
-      label.style.opacity = on ? 1 : 0;
       return;
     }
     if (on) {
-      label.style.opacity = 1;
       M.animate(dot, { scale: [0, 1], opacity: [0, 1] }, { type: "spring", bounce: 0.45, duration: 0.6 });
       M.animate(halo, { scale: [0, 1], opacity: [0, 0.3] }, { type: "spring", bounce: 0.2, duration: 0.9 });
       M.animate(lead, { strokeDashoffset: [1, 0] }, { duration: 0.7, delay: 0.25, ease: [0.22, 1, 0.36, 1] });
@@ -130,31 +166,90 @@ function story(hero, svg, box, beats, d, ctl) {
       M.animate([dot, halo], { scale: 0, opacity: 0 }, { duration: 0.35, delay: 0.2, ease: "easeIn" });
     }
   };
-  const lis = [...beats.children];
 
-  let L = null;
-  const layout = () => {
-    const hr = hero.getBoundingClientRect(), br = box.getBoundingClientRect();
-    L = { x: br.left - hr.left, y: br.top - hr.top, w: br.width, h: br.height, hw: hr.width, hh: hr.height };
-    svg.setAttribute("width", hr.width); svg.setAttribute("height", hr.height);
+  let P = null, shown = false, raf = 0, t0 = performance.now(), busy = false, alive = true;
+  // between loops the backbone rearranges itself: the ribbons hand over to a tube along the backbone,
+  // drawn exactly where the 3D view has it on screen; the tube twists and refolds into the next protein's
+  // backbone, and the ribbons fade back in over it
+  const mc = document.createElement("canvas"), mg = mc.getContext("2d");
+  mc.className = "morph"; hero.appendChild(mc);
+  const sizeMorph = () => { const dpr = window.devicePixelRatio || 1; mc.width = L.hw * dpr; mc.height = L.hh * dpr; mc.style.width = `${L.hw}px`; mc.style.height = `${L.hh}px`; mg.setTransform(dpr, 0, 0, dpr, 0, 0); };
+  sizeMorph();
+  const TUBE = [[255, 222, 84], [214, 234, 116], [150, 210, 136], [124, 190, 242]];
+  const tubeAt = (u) => { const k = Math.min(TUBE.length - 2, Math.floor(u * (TUBE.length - 1))), r = u * (TUBE.length - 1) - k; return `rgb(${TUBE[k].map((v, j) => Math.round(v + (TUBE[k + 1][j] - v) * r)).join(",")})`; };
+  const N = 320;
+  const resample = (pts) => {
+    const n = pts.length, d = pts.slice(1).map((q, k) => Math.hypot(q[0] - pts[k][0], q[1] - pts[k][1]));
+    const med = [...d].sort((x, y) => x - y)[d.length >> 1] || 1, gap = d.map((x) => x > 2.6 * med);   // chain breaks
+    const at = (f) => { const k = Math.min(n - 2, Math.floor(f)), r = f - k; return [lerp(pts[k][0], pts[k + 1][0], r), lerp(pts[k][1], pts[k + 1][1], r)]; };
+    const fs = [...Array(N).keys()].map((i) => (i * (n - 1)) / (N - 1));
+    return { p: fs.map(at), gap: fs.slice(0, -1).map((f, i) => { for (let k = Math.floor(f); k < Math.ceil(fs[i + 1]); k++) if (gap[k]) return true; return false; }) };
   };
-  layout();
-  // molecule layout in the panel
-  const xs = d.atoms.map((a) => a[0]), ys = d.atoms.map((a) => a[1]);
-  const bw = Math.max(...xs) - Math.min(...xs) || 1, bh = Math.max(...ys) - Math.min(...ys) || 1, mx = (Math.max(...xs) + Math.min(...xs)) / 2, my = (Math.max(...ys) + Math.min(...ys)) / 2;
-
-  let cycle = -1, P = null, shown = false, raf = 0;
-  const t0 = performance.now();
+  // a smooth tube through the backbone (Catmull-Rom), drawn in short runs so later strands pass over earlier ones
+  const drawTube = (pts, gaps, alpha) => {
+    mg.clearRect(0, 0, L.hw, L.hh);
+    if (alpha <= 0) return;
+    mg.globalAlpha = alpha; mg.lineCap = "round"; mg.lineJoin = "round";
+    const RUN = 12;
+    for (let s0 = 0; s0 < N - 1; s0 += RUN) {
+      const path = new Path2D();
+      let open = false;
+      for (let i = s0; i < Math.min(N - 1, s0 + RUN); i++) {
+        if (gaps[i]) { open = false; continue; }
+        const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(N - 1, i + 2)];
+        if (!open) { path.moveTo(p1[0], p1[1]); open = true; }
+        path.bezierCurveTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6, p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, p2[0], p2[1]);
+      }
+      mg.strokeStyle = "rgba(85,96,58,.42)"; mg.lineWidth = 7; mg.stroke(path);
+      mg.strokeStyle = tubeAt(Math.min(1, (s0 + RUN / 2) / (N - 1))); mg.lineWidth = 4.6; mg.stroke(path);
+    }
+    mg.globalAlpha = 1;
+  };
+  // the morph's shape at e (0 to 1): factored out so #/?morph=0.5 can hold one moment of it, for screenshots
+  const morphAt = (A, B, e) => {
+    const ca = A.p.reduce((m, q) => [m[0] + q[0] / N, m[1] + q[1] / N], [0, 0]), cb = B.p.reduce((m, q) => [m[0] + q[0] / N, m[1] + q[1] / N], [0, 0]);
+    const lift = Math.sin(Math.PI * e), c = [lerp(ca[0], cb[0], e), lerp(ca[1], cb[1], e)];
+    const pts = A.p.map((q, i) => {
+      const u = i / (N - 1), x = lerp(q[0], B.p[i][0], e) - c[0], y = lerp(q[1], B.p[i][1], e) - c[1];
+      const th = lift * (0.5 + 0.9 * u) * 0.9, sc = 1 + 0.1 * lift;     // a twist that runs along the chain
+      return [c[0] + sc * (x * Math.cos(th) - y * Math.sin(th)), c[1] + sc * (x * Math.sin(th) + y * Math.cos(th))];
+    });
+    drawTube(pts, e < 0.5 ? A.gap : B.gap, 1);
+  };
+  const tween = (dur, fn, ease = "easeInOut") => (M ? M.animate(0, 1, { duration: dur, ease, onUpdate: fn }).finished : (fn(1), Promise.resolve()));
+  const next = async () => {
+    busy = true;
+    const nd = await api(`/api/hero/story?i=${(d.i + 1) % d.n}`);
+    if (!alive) return;
+    callout(false, true); P = null;
+    if (shown) { ctl.clearLigand(); shown = false; }
+    ctl.pause();
+    const toHero = (q) => [q.x - L.left, q.y - L.top];
+    const A = resample(ctl.outline().map(toHero));
+    await tween(0.45, (t) => { drawTube(A.p, A.gap, t); molEl.style.opacity = 1 - t; });
+    if (!alive) return;
+    await ctl.load(`/api/hero.pdb?id=${nd.pdb}`);
+    if (!alive) return;
+    build(nd);
+    const B = resample(ctl.outline().map(toHero));
+    await tween(2.0, (e) => morphAt(A, B, e), [0.65, 0, 0.35, 1]);
+    if (!alive) return;
+    await tween(0.6, (t) => { molEl.style.opacity = t; drawTube(B.p, B.gap, 1 - t); }, "easeOut");
+    mg.clearRect(0, 0, L.hw, L.hh);
+    ctl.resume();
+    t0 = performance.now(); busy = false;
+  };
   const frame = (now, fixed) => {
-    const T = fixed != null ? fixed : ((now - t0) / 1000) % STORY_T;
-    const c = fixed != null ? 0 : Math.floor((now - t0) / 1000 / STORY_T);
-    if (c !== cycle) { cycle = c; callout(false, true); P = null; if (shown) { ctl.clearLigand(); ctl.resume(); shown = false; } }
+    if (!alive) return;
+    if (busy && fixed == null) { raf = requestAnimationFrame(frame); return; }
+    const T = fixed != null ? fixed : (now - t0) / 1000;
+    g.style.visibility = "visible";
+    if (T >= STORY_T && fixed == null) { next(); raf = requestAnimationFrame(frame); return; }
     const x0 = L.x + 8, x1 = L.x + L.w - 8, base = L.y + L.h - 22, H = L.h - 56;
-    const sx = (mz) => lerp(x0, x1, (mz - 30) / 105);
+    const sx = (mz) => lerp(x0, x1, (mz - lo) / (hi - lo));
     const tops = d.peaks.map(([mz, h], i) => [sx(mz), base - h * H * ease((T - 0.3 - i * 0.28) / 0.6)]);
     // 1. read: bars rise, a scan line passes
-    const mG = ease((T - 4.2) / 1.8);                                       // how far the peaks have become atoms
-    const off = 1 - mG;
+    const off = 1 - ease((T - 4.2) / 1.8);                                  // how much is still a spectrum
     axis.setAttribute("x1", x0 - 4); axis.setAttribute("x2", x1 + 4); axis.setAttribute("y1", base); axis.setAttribute("y2", base);
     axis.style.opacity = clamp(T / 0.4) * off;
     const sc = clamp((T - 0.3) / 2.6);
@@ -170,26 +265,27 @@ function story(hero, svg, box, beats, d, ctl) {
     const s = Math.min((L.w - 90) / bw, (L.h - 80) / bh, 40), C = [L.x + L.w / 2, L.y + L.h / 2 - 8];
     let f = 0;
     if (T >= 8.2) {
-      if (!P) { ctl.pause(); const r = ctl.screenOf(d.centre), hr = hero.getBoundingClientRect(); P = [r.x - hr.left, r.y - hr.top]; }   // 3Dmol answers in window coordinates
+      if (!P) { ctl.pause(); const r = ctl.screenOf(d.centre); P = [r.x - L.left, r.y - L.top]; }   // 3Dmol answers in window coordinates
       f = ease((T - 8.2) / 1.7);
     }
     const shrink = 1 - 0.7 * f, cx = P ? lerp(C[0], P[0], f) : C[0], cy = P ? lerp(C[1], P[1], f) - Math.sin(f * Math.PI) * 60 : C[1];
     const pos = d.atoms.map(([ax, ay], i) => {
       const A = [cx + (ax - mx) * s * shrink, cy - (ay - my) * s * shrink];
-      const m = ease((T - 4.2 - i * 0.07) / 1.6);
+      const m = ease((T - 4.2 - (i * 0.6) / d.atoms.length) / 1.6);
       const [bx, by] = tops[i % tops.length];
       return [lerp(bx, A[0], m), lerp(by, A[1], m), m];
     });
     const molFade = (1 - clamp((f - 0.72) / 0.28)) * clamp((T - 3.9) / 0.3);
-    atoms.forEach((g, i) => {
+    const atomScale = Math.min(1, s / 26);
+    atoms.forEach((a, i) => {
       const [x, y, m] = pos[i];
-      g.setAttribute("transform", `translate(${x},${y}) scale(${lerp(0.7, 1, m) * (0.55 + 0.45 * shrink)})`);
-      g.style.opacity = molFade;
+      a.setAttribute("transform", `translate(${x},${y}) scale(${lerp(0.7, 1, m) * (0.55 + 0.45 * shrink) * atomScale})`);
+      a.style.opacity = molFade;
     });
     const k = ease((T - 6.0) / 0.9);
     bonds.forEach(([l1, l2], j) => {
       const [a, b] = d.bonds[j], [ax, ay] = pos[a], [bx2, by2] = pos[b];
-      const len = Math.hypot(bx2 - ax, by2 - ay) || 1, nx = -(by2 - ay) / len * 3.2 * shrink, ny = (bx2 - ax) / len * 3.2 * shrink;
+      const len = Math.hypot(bx2 - ax, by2 - ay) || 1, gap = 3.2 * shrink * atomScale, nx = -(by2 - ay) / len * gap, ny = (bx2 - ax) / len * gap;
       [[l1, 0], [l2, 1]].forEach(([l, o]) => {
         if (!l) return;
         l.setAttribute("x1", ax + nx * o); l.setAttribute("y1", ay + ny * o); l.setAttribute("x2", lerp(ax, bx2, k) + nx * o); l.setAttribute("y2", lerp(ay, by2, k) + ny * o);
@@ -198,23 +294,36 @@ function story(hero, svg, box, beats, d, ctl) {
     });
     formula.setAttribute("x", C[0]); formula.setAttribute("y", L.y + L.h + 4);
     formula.style.opacity = clamp((T - 6.6) / 0.5) * (1 - clamp((T - 8.2) / 0.4));
-    // 3. bind: a dashed arc to the pocket, then the pocket answers
+    // 3. bind: the molecule settles into the pocket, which answers with a callout
     if (P) {
       if (f > 0.82 && !shown) { ctl.showLigand(d.sdf, d.pocket); shown = true; }
       if (f >= 1 && T < 12.9) callout(true, fixed != null);
       if (T >= 12.9) callout(false, fixed != null);
     }
-    if (T >= 13.4 && shown && fixed == null) { ctl.clearLigand(); ctl.resume(); shown = false; }
     const beat = T < 4 ? 0 : T < 8.2 ? 1 : 2;
     lis.forEach((li, i) => { li.classList.toggle("on", i === beat); li.querySelector("s").style.width = i === beat ? `${100 * clamp(beat === 0 ? T / 4 : beat === 1 ? (T - 4) / 4.2 : (T - 8.2) / 5.8)}%` : "0"; });
     if (fixed == null) raf = requestAnimationFrame(frame);
   };
-  const still = parseFloat((location.hash.match(/story=([\d.]+)/) || [])[1]);   // #/?story=9 holds one moment, for screenshots
+  const still = parseFloat((location.hash.match(/story=([\d.]+)/) || [])[1]);   // #/?story=11&s=2 holds one moment of one complex, for screenshots
   const held = REDUCE || !isNaN(still) ? (isNaN(still) ? 11 : still) : null;
-  const onResize = () => { layout(); P = null; callout(false, true); if (held != null) frame(0, held); };
+  const onResize = () => { layout(); sizeMorph(); P = null; callout(false, true); if (heldDraw) heldDraw(); else if (held != null) frame(0, held); };
   window.addEventListener("resize", onResize);
-  if (held != null) frame(0, held); else raf = requestAnimationFrame(frame);
-  return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); if (breathe) breathe.stop(); label.remove(); };
+  let heldDraw = null;
+  const heldMorph = parseFloat((location.hash.match(/morph=([\d.]+)/) || [])[1]);
+  if (!isNaN(heldMorph)) {
+    setTimeout(async () => {                             // after the window has settled, since a resize clears the canvas
+      const toHero = (q) => [q.x - L.left, q.y - L.top];
+      ctl.pause();
+      const A = resample(ctl.outline().map(toHero));
+      const nd = await api(`/api/hero/story?i=${(d.i + 1) % d.n}`);
+      await ctl.load(`/api/hero.pdb?id=${nd.pdb}`);
+      molEl.style.opacity = 0;
+      const B = resample(ctl.outline().map(toHero));
+      heldDraw = () => morphAt(A, B, heldMorph);
+      heldDraw();
+    }, 1500);
+  } else if (held != null) frame(0, held); else raf = requestAnimationFrame(frame);
+  return () => { alive = false; cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); if (breathe) breathe.stop(); label.remove(); mc.remove(); };
 }
 
 async function viewStart() {
@@ -241,18 +350,20 @@ async function viewStart() {
         <ol class="beats" id="beats">${["Read the peaks", "Name the molecule", "Find what it binds"].map((t, i) => `<li><b>0${i + 1}</b>${t}<i><s></s></i></li>`).join("")}</ol>
       </div>
       <svg class="story" id="story" aria-hidden="true"></svg>
-      <span class="hero-cap tiny">Illustration: benzamidine in trypsin, PDB 3PTB, public domain</span>
+      <span class="hero-cap tiny" id="heroCap"></span>
     </section>
     ${s.runs.length ? `${rule(1)}<div class="row between sp24"><h2 class="heading">Open a run</h2><span class="tag">${n(s.runs.length)} on this machine</span></div>
       <div class="runs sp24">${s.runs.slice(0, 6).map((x) => `<button class="run" data-run="${esc(x.name)}"><span class="tag ${x.kind}">${kind(x)}</span>
         <span class="big-n">${n(x.images)}</span><span class="small">images</span><span class="tiny">${esc(x.name.slice(6, 8))}/${esc(x.name.slice(4, 6))} ${esc(x.name.slice(9, 11))}:${esc(x.name.slice(11, 13))}</span></button>`).join("")}</div>` : ""}`;
   onLeave(rings(document.getElementById("rings")));
   const molEl = document.getElementById("heroMol");
-  Promise.all([window.Mol3D.hero(molEl, "/api/hero.pdb"), api("/api/hero/story")]).then(([h, d]) => {
+  const first = +((location.hash.match(/[?&]s=(\d+)/) || [])[1] || 0);
+  api(`/api/hero/story?i=${first}`).then(async (d) => {
+    const h = await window.Mol3D.hero(molEl, `/api/hero.pdb?id=${d.pdb}`);
     if (!h) return;
     if (!document.body.contains(molEl)) return window.Mol3D.dispose(h);
     onLeave(() => window.Mol3D.dispose(h));
-    if (d && d.atoms) onLeave(story(molEl.parentElement, document.getElementById("story"), document.getElementById("storyBox"), document.getElementById("beats"), d, h));
+    onLeave(story(molEl.parentElement, document.getElementById("story"), document.getElementById("storyBox"), document.getElementById("beats"), document.getElementById("heroCap"), d, h));
   });
 
   const note = (t) => (document.getElementById("note").textContent = t);
