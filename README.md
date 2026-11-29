@@ -111,7 +111,7 @@ uv sync
 uv run python -m biohack      # every submission file, from the images
 ```
 
-No network is used. The stages, each reading the files of the one before:
+The stages, each reading the files of the one before. Every stage has a `--skip-<stage>` flag.
 
 | Stage | Code | Writes |
 |---|---|---|
@@ -119,22 +119,41 @@ No network is used. The stages, each reading the files of the one before:
 | 2 library1 | `biohack.run_library1` (spectral search in `data/ms_database/`) | `outputs/ids_library1.csv` |
 | 3 library2 | `biohack.library2` (the 1,500 `data/candidates/`), only for spectra Library 1 is unsure of | `outputs/ids_library2.csv` |
 | 4 merge | `biohack.__main__` | `submission_files/structures.csv` |
-| 5 targets | `biohack.__main__` | `submission_files/targets.csv` |
+| 5 ligands | `biohack.ligand_mapping`, one id per distinct structure | `outputs/docking_handoff/ligands.csv`, `ligand_map.csv` |
+| 6 dock | `biohack.modal_dock` (AutoDock Vina into the five pockets) | `outputs/docking.csv`, `outputs/docking_results/` |
+| 7 targets | `biohack.__main__`, from this run's docking | `submission_files/targets.csv`, `submission_files/poses/` |
+| 8 evaluate | `biohack.evaluate_submission` | its report, `outputs/evaluation/` |
 
 The merge takes Library 1 when its score reaches `--threshold`, else a Library 2 candidate, else
-Library 1's best guess anyway. Until docking exists, targets come from `src/biohack/manual_picks.csv`
-if present, else a placeholder of three distinct spectra per target.
+Library 1's best guess anyway.
 
-A full run takes about 45 minutes on an 18-core laptop: 2 for the images, about 37 for Library 1
-(one process; spectra with no printed precursor are compared with the whole library), and a few for
-Library 2, which runs in parallel. Intermediate files and logs go in `outputs/pipeline/`.
+**Docking needs Modal** (`uv run modal token new` once), or a conda environment with `vina`, `meeko`
+and `openbabel`; Vina has no pip wheel. So it has three modes:
+
+| Mode | Command adds | What happens |
+|---|---|---|
+| default | nothing | Docking is skipped. `targets.csv` and the poses are left exactly as they are |
+| run | `--modal` | Docks the whole shortlist on Modal and waits for it (hours), then installs the picks and poses |
+| fetch | `--collect` | Downloads a finished run's results from the Modal volume, docks nothing, installs them |
+
+Results are installed only when they are complete and make a valid `targets.csv`; otherwise nothing
+changes. If `src/biohack/manual_picks.csv` exists (`target_id,spectrum_id,rank`, extra columns such
+as a reason allowed), its picks take the ranks they name and docking fills the rest. It is checked
+first (at most 3 per target, only spectrum ids in `spectra.mgf`) and applied whenever new docking
+results are installed. `--docking-label smoke` fetches the 5-molecule test run instead of the full one.
+
+A full run without docking takes about 45 minutes on an 18-core laptop: 2 for the images, about 37
+for Library 1 (one process; spectra with no printed precursor are compared with the whole library),
+and a few for Library 2, which runs in parallel. Intermediate files and logs go in `outputs/pipeline/`.
+Only `--modal` and `--collect` use the network.
 
 Rerun later stages without repeating earlier ones:
 
 ```bash
-uv run python -m biohack --skip-extract                        # libraries, merge, targets
-uv run python -m biohack --skip-extract --skip-library1        # Library 2, merge, targets
+uv run python -m biohack --skip-extract                        # libraries onwards
+uv run python -m biohack --skip-extract --skip-library1        # Library 2 onwards
 uv run python -m biohack --skip-extract --skip-library1 --skip-library2 --threshold 0.8
+uv run python -m biohack --skip-extract --skip-library1 --skip-library2 --skip-merge --collect
 uv run python -m biohack --help
 ```
 
