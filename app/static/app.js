@@ -436,17 +436,18 @@ async function viewResults() {
   const withGuess = r.binding.targets.filter((t) => t.picks.length).length;
   $view.innerHTML = `
     <span class="tag sp16">Results</span>
-    <h1 class="display sp24">${n(s.spectra)} spectra read,<br>${n(named)} molecules named</h1>
+    <h1 class="display sp24"><span class="fig">${n(s.spectra)}</span> spectra read,<br><span class="fig">${n(named)}</span> molecules named</h1>
     <div class="grid4 sp40">
       <div class="card stat"><div class="k">Spectra read</div><div class="v" data-count="${s.spectra}">0</div><div class="s">${n(s.images)} images, ${n(s.stacked)} stacked</div></div>
       <div class="card stat"><div class="k">Molecules named</div><div class="v" data-count="${named}">0</div>
         ${r.example ? `<div class="s">from the example's answer key</div>` : `<div class="bar"><span style="flex:${l1 || 0.0001};background:var(--violet)"></span><span style="flex:${l2 || 0.0001};background:var(--ember)"></span></div><div class="legend sp8"><span><span class="dot d-l1"></span>Library 1 ${l1}</span><span><span class="dot d-l2"></span>Library 2 ${l2}</span></div>`}</div>
       <div class="card stat"><div class="k">Proteins with a binder</div><div class="v"><span data-count="${withGuess}">0</span> <small>of 5</small></div><div class="s">${r.binding.has_rows ? "ranked picks from docking" : "no docking yet"}</div></div>
       <div class="card stat"><div class="k">Peak recall</div><div class="v">${e ? `<span data-count="${pc(e.recall)}">0</span><small>%</small>` : `<small>not measured</small>`}</div>
-        <div class="s">${e ? `precision ${pc(e.precision)}%, median m/z error ${e.mz_med}, on ${n(e.n_charts)} test charts` : ""}</div></div>
+        <div class="s">${e ? `${pc(e.precision)}% precision on ${n(e.n_charts)} test charts` : ""}</div></div>
     </div>
-    ${e ? `<details class="sp16" id="acc"><summary>Accuracy by image style${a.extractor_now && !a.extractor_now.startsWith(e.commit) ? ` (measured on extractor ${esc(e.commit)}, now ${esc(a.extractor_now)})` : ""}${a.top1 ? "" : ", molecule top-1 not measured yet"}</summary>
-      <div class="card sp16">${styleBars(a.styles)}</div></details>` : ""}
+    ${e ? `<details class="logbox sp24" id="acc"><summary>Accuracy by image style</summary>
+      <div class="card sp16"><p class="small" style="margin:0 0 20px">Measured on ${n(e.n_charts)} test charts drawn from made-up spectra, median m/z error ${e.mz_med}.
+        ${a.extractor_now && !a.extractor_now.startsWith(e.commit) ? `Extractor ${esc(e.commit)} at the time, ${esc(a.extractor_now)} now.` : ""} ${a.top1 ? "" : "Molecule top-1 accuracy not measured yet."}</p>${styleBars(a.styles)}</div></details>` : ""}
 
     ${rule(1)}<div class="row between sp24"><h2 class="heading">Binders</h2><span class="tag">Click a protein to explore it</span></div>
     <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
