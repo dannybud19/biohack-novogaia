@@ -30,7 +30,14 @@
     const sc = xScale(peaks.map((p) => p[0]), width, padL, padR);
     const Y = (v) => base - v * (base - padT);
     const order = peaks.map((_, i) => i).sort((a, b) => peaks[a][0] - peaks[b][0]);
-    const top = new Set([...peaks.keys()].sort((a, b) => peaks[b][1] - peaks[a][1]).slice(0, label));
+    // label the tallest peaks, skipping any whose label would collide with a taller neighbour's
+    const top = new Set(), placed = [];
+    for (const i of [...peaks.keys()].sort((a, b) => peaks[b][1] - peaks[a][1])) {
+      if (top.size >= label) break;
+      const x = sc.X(peaks[i][0]), y = Y(peaks[i][1]);
+      if (placed.some(([px, py]) => Math.abs(px - x) < 46 && Math.abs(py - y) < 16)) continue;
+      top.add(i); placed.push([x, y]);
+    }
     let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="Spectrum with ${peaks.length} peaks">`;
     [0.5, 1].forEach((v) => (s += `<line x1="${padL}" x2="${width - padR}" y1="${Y(v)}" y2="${Y(v)}" stroke="${STONE}"/>`));
     s += `<line x1="${padL}" x2="${width - padR}" y1="${base + 0.5}" y2="${base + 0.5}" stroke="#d8d3cd"/>`;
@@ -44,13 +51,13 @@
   }
 
   function mirror(query, ref, pairs, { width = 760, height = 320, topLabel = "Read from the image", bottomLabel = "Library spectrum" } = {}) {
-    const padL = 34, padR = 12, mid = height / 2, half = mid - 30;
+    const padL = 34, padR = 12, mid = (height - 18) / 2, half = mid - 30;     // room at the foot for the m/z axis
     const sc = xScale([...query.map((p) => p[0]), ...ref.mz], width, padL, padR);
     const pq = new Set(pairs.map((p) => p[0])), pr = new Set(pairs.map((p) => p[1]));
     const maxR = Math.max(...ref.int, 1e-9);
     let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="${pairs.length} matched peaks">`;
-    s += `<text x="${padL}" y="14" class="cap">${esc(topLabel)}</text><text x="${padL}" y="${height - 8}" class="cap">${esc(bottomLabel)}</text>`;
-    s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="#d8d3cd"/>`;
+    s += `<text x="${padL}" y="14" class="cap">${esc(topLabel)}</text><text x="${padL}" y="${height - 26}" class="cap">${esc(bottomLabel)}</text>`;
+    s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="#d8d3cd"/>` + ticks(sc, height - 4);
     query.forEach(([mz, it], i) => (s += stick(sc.X(mz).toFixed(1), mid, mid - it * half, pq.has(i) ? INK : ASH, 2, i * 25, `m/z ${mz.toFixed(4)}`)));
     ref.mz.forEach((mz, j) => (s += stick(sc.X(mz).toFixed(1), mid, mid + (ref.int[j] / maxR) * half, pr.has(j) ? VIOLET : "#c9c2f5", 2, 150 + j * 25, `library m/z ${mz.toFixed(4)}`)));
     pairs.forEach(([qi, rj], k) => {
@@ -61,13 +68,14 @@
   }
 
   function fragments(observed, predicted, matchedMz, { width = 760, height = 280, plain = false } = {}) {
-    const padL = 34, padR = 12, mid = height * 0.6, half = mid - 26;
+    // observed peaks above the line, predicted fragments as ticks below it, then the m/z axis, then the caption
+    const padL = 34, padR = 12, mid = height * 0.6, half = mid - 26, H = mid + 80;
     const all = [...observed.map((p) => p[0]), ...predicted];
     if (!all.length) return `<div class="empty-plot">Nothing to draw</div>`;
     const sc = xScale(all, width, padL, padR);
     const hit = new Set(matchedMz.map((m) => m.toFixed(4)));
-    let s = `<svg class="plot" viewBox="0 0 ${width} ${height}" role="img" aria-label="Observed peaks above, predicted fragments below">`;
-    s += `<text x="${padL}" y="14" class="cap">Observed</text><text x="${padL}" y="${height - 30}" class="cap">Predicted fragments</text>`;
+    let s = `<svg class="plot" viewBox="0 0 ${width} ${H}" role="img" aria-label="Observed peaks above, predicted fragments below">`;
+    s += `<text x="${padL}" y="14" class="cap">Observed</text><text x="${padL}" y="${H - 4}" class="cap">Predicted fragments below the line</text>`;
     s += `<line x1="${padL}" x2="${width - padR}" y1="${mid}" y2="${mid}" stroke="#d8d3cd"/>`;
     observed.forEach(([mz, it], i) => {
       const explained = hit.has(mz.toFixed(4)), x = sc.X(mz).toFixed(1);
@@ -75,7 +83,7 @@
       if (plain && explained) s += `<circle cx="${x}" cy="${(mid - it * half).toFixed(1)}" r="0" data-r="4.5" data-delay="${700 + i * 25}" fill="${EMBER}" stroke="#fdfcfc" stroke-width="2"/>`;
     });
     predicted.forEach((mz, k) => (s += stick(sc.X(mz).toFixed(1), mid + 6, mid + 34, EMBER, 1.5, 300 + k * 12, `predicted m/z ${mz.toFixed(4)}`)));
-    return s + ticks(sc, height - 6) + `</svg>`;
+    return s + ticks(sc, mid + 54) + `</svg>`;
   }
 
   // 2D skeletal formula from RDKit layout coordinates; bonds draw themselves in, heteroatoms labelled

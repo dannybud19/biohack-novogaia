@@ -330,8 +330,8 @@ const STAGE_SUB = { read: "Axes, ticks, every bar, the printed header", lib1: "A
 async function viewRun() {
   const want = (location.hash.match(/stage=(read|lib1|lib2)/) || [])[1];
   const wantId = decodeURIComponent((location.hash.match(/[?&]id=([^&]+)/) || [])[1] || "");
-  $view.innerHTML = `<div class="stepper sp8" id="stepper"></div><div class="progress" id="prog"><span style="width:0"></span></div><div id="stage" class="sp40"></div>
-    <div class="sp40"><details id="logbox"><summary>Process log</summary><div class="log sp16" id="log"></div></details></div>`;
+  $view.innerHTML = `<nav class="steps sp16" id="stepper" aria-label="Pipeline stages"></nav><div id="stage" class="sp56"></div>
+    <div class="rule sp64" style="background-size:6px 4px"></div><details id="logbox" class="logbox sp24"><summary>Process log</summary><div class="log sp16" id="log"></div></details>`;
   let timer = 0, shown = "";
   onLeave(() => clearTimeout(timer));
   const tick = async () => {
@@ -343,15 +343,18 @@ async function viewRun() {
     }
     const cur = Math.max(0, r.stage), st = r.stages[cur] || {};
     const key = want || (r.state === "done" ? "read" : st.key || "read");
-    document.getElementById("stepper").innerHTML = r.stages.map((s, i) => {
-      const done = s.status === "done" || s.status === "skipped";
-      const active = key === s.key && (want || r.state === "running");
-      const cls = `step ${done ? "done" : ""} ${active ? "on " + s.key : ""} ${s.status === "failed" ? "failed" : ""}`;
-      const label = `<i></i>${STAGE_TITLE[s.key]}${s.status === "running" && s.total ? ` <span class="mono">${n(s.done)}/${n(s.total)}</span>` : ""}`;
-      return done || s.status === "failed" ? `<a class="${cls}" href="#/run?stage=${s.key}">${label}</a>` : `<span class="${cls}">${label}</span>`;
-    }).join("") + (r.state === "done" ? `<a class="step on" href="#/results"><i></i>Results</a>` : `<span class="step"><i></i>Results</span>`);
-    const frac = r.state === "done" ? 1 : st.total ? Math.min(1, st.done / st.total) : 0;
-    document.getElementById("prog").firstElementChild.style.width = `${frac * 100}%`;
+    // the step track: number, name, state, and a thin line that fills as the stage runs
+    const steps = [...r.stages.map((x) => ({ ...x, title: STAGE_TITLE[x.key] })), { key: "results", title: "Results", status: r.state === "done" ? "done" : "pending" }];
+    document.getElementById("stepper").innerHTML = steps.map((x, i) => {
+      const frac = x.status === "done" ? 1 : x.status === "running" && x.total ? Math.min(1, x.done / x.total) : 0;
+      const state = x.status === "done" ? "Done" : x.status === "skipped" ? "Skipped" : x.status === "failed" ? "Failed"
+        : x.status === "running" ? (x.total ? `${n(x.done)} of ${n(x.total)}` : "Running") : "Waiting";
+      const on = x.key === "results" ? false : key === x.key;
+      const inner = `<b>0${i + 1}</b><span class="nm">${x.title}</span><span class="st">${state}</span><i class="${x.status === "skipped" ? "skip" : ""}"><s style="width:${frac * 100}%"></s></i>`;
+      const href = x.key === "results" ? "#/results" : `#/run?stage=${x.key}`;
+      const live = x.status === "done" || x.status === "skipped" || x.status === "failed" || x.status === "running";
+      return live ? `<a class="step2 ${x.status} ${on ? "on" : ""}" href="${href}">${inner}</a>` : `<span class="step2 ${x.status}">${inner}</span>`;
+    }).join("");
     const log = document.getElementById("log");
     log.textContent = r.log.join("\n") || "No output yet.";
     log.scrollTop = log.scrollHeight;
@@ -374,50 +377,53 @@ async function viewRun() {
 function stageNav(key, v) {
   if (!v.ids || !v.ids.length || !v.id) return "";
   const i = v.ids.indexOf(v.id);
-  const go = (j, l) => (j >= 0 && j < v.ids.length ? `<a class="btn sm" href="#/run?stage=${key}&id=${encodeURIComponent(v.ids[j])}">${l}</a>` : `<span class="btn sm" disabled>${l}</span>`);
-  return `<div class="row">${go(i - 1, "←")}<span class="mono" style="color:var(--smoke)">${n(i + 1)} / ${n(v.ids.length)}</span>${go(i + 1, "→")}<a class="btn sm ghost" href="#/spectrum/${encodeURIComponent(v.id)}">Open ${esc(v.id)}</a></div>`;
+  const go = (j, l, label) => (j >= 0 && j < v.ids.length ? `<a href="#/run?stage=${key}&id=${encodeURIComponent(v.ids[j])}" aria-label="${label}">${l}</a>` : `<span aria-disabled="true">${l}</span>`);
+  return `<div class="row"><div class="pager">${go(i - 1, "←", "Previous")}<span class="pos"><b>${n(i + 1)}</b> of ${n(v.ids.length)}</span>${go(i + 1, "→", "Next")}</div>
+    <a class="btn sm" href="#/spectrum/${encodeURIComponent(v.id)}">Open ${esc(v.id)} <span aria-hidden="true">↗</span></a></div>`;
 }
 
 function stageView(key, v, r) {
-  const head = `<div class="row between"><div><h2 class="heading">${STAGE_TITLE[key]}</h2><p class="small sp8">${STAGE_SUB[key]}</p></div>${stageNav(key, v)}</div>`;
-  if (!v.id) return `${head}<div class="card sp24" style="text-align:center;padding:56px"><p class="lede" style="margin:0 auto">${esc(v.reason || "Nothing to show yet.")}</p></div>`;
-  const s = r.stats;
+  const head = `<div class="row between" style="align-items:flex-end"><div><h2 class="heading">${STAGE_TITLE[key]}</h2><p class="small sp8">${STAGE_SUB[key]}</p></div>${stageNav(key, v)}</div>`;
+  if (!v.id) {
+    const skipped = (r.stages.find((x) => x.key === key) || {}).status === "skipped";
+    return `${head}<div class="note sp32"><span class="tag">${skipped ? "Skipped" : "Nothing yet"}</span><p>${esc(v.reason || "Nothing to show yet.")}</p></div>`;
+  }
+  const s = r.stats, done = r.state === "done", sofar = done ? "" : " so far";
+  const tile = (k, val, sub = "") => `<div class="card stat"><div class="k">${k}</div><div class="v">${val}</div>${sub ? `<div class="s">${sub}</div>` : ""}</div>`;
   if (key === "read") {
     const hdr = Object.entries(v.header);
-    return `${head}<div class="detail sp24">
-      <div class="card white"><div class="row between"><span class="title mono">${esc(v.id)}</span><span class="small">${esc(v.image)}${v.n_panels > 1 ? `, panel ${"abcdefgh"[v.panel]}` : ""}</span></div>
+    return `${head}<div class="grid3 sp32">
+        ${tile("Peaks in this spectrum", `<span data-count="${v.peaks.length}">0</span>`)}
+        ${tile(`Spectra read${sofar}`, `<span data-count="${Math.max(s.spectra, (v.ids || []).length)}">0</span>`, s.images ? `${n(s.images)} images, ${n(s.stacked)} stacked` : "")}
+        ${tile("Header fields read", `<span data-count="${hdr.length}">0</span><small> of 7</small>`, hdr.length ? "printed on the image" : "no header printed")}
+      </div>
+      <div class="card white sp16 split"><div><div class="row between"><span class="title mono">${esc(v.id)}</span><span class="small">${esc(v.image)}${v.n_panels > 1 ? `, panel ${"abcdefgh"[v.panel]}` : ""}</span></div>
         <div class="sp16">${spectrum(v.peaks)}</div></div>
-      <div style="display:grid;gap:16px">
-        <div class="card stat"><div class="k">Peaks in this spectrum</div><div class="v" data-count="${v.peaks.length}">0</div></div>
-        <div class="card stat"><div class="k">Spectra read so far</div><div class="v" data-count="${s.spectra}">0</div><div class="s">${n(s.images)} images, ${n(s.stacked)} stacked</div></div>
-        <div class="card"><div class="k small">Header read</div><div class="facts sp16">${hdr.length ? hdr.map(([k, val]) => `<span class="k">${k}</span><span class="mono">${esc(val)}</span>`).join("") : `<span class="k">none printed</span><span></span>`}</div></div>
-      </div></div>`;
+        <aside><span class="small">Header read</span><div class="facts sp16">${hdr.length ? hdr.map(([k, val]) => `<span class="k">${k}</span><span class="mono">${esc(val)}</span>`).join("") : `<span class="k">none printed</span><span></span>`}</div></aside></div>`;
   }
   if (key === "lib1") {
-    return `${head}<div class="detail sp24">
-      <div class="card white">${v.library ? mirror(v.query, v.library, v.pairs || [], { topLabel: `${v.id}, read from the image`, bottomLabel: `Library spectrum, ${v.library.name || v.inchikey14}` }) : spectrum(v.query)}
+    return `${head}<div class="grid3 sp32">
+        ${tile(`<span class="dot d-l1"></span>Cosine similarity`, v.score == null ? "n/a" : `<span data-count="${v.score}" data-dp="2">0.00</span>`, "1.00 is identical")}
+        ${tile("Peaks matched", `<span data-count="${(v.pairs || []).length}">0</span><small> of ${v.query.length}</small>`, "within 0.07 m/z")}
+        ${tile(`Named by Library 1${sofar}`, `<span data-count="${s.lib1}">0</span>`, `of ${n(s.spectra)} spectra`)}
+      </div>
+      <div class="card white sp16">${v.library ? mirror(v.query, v.library, v.pairs || [], { width: 1100, height: 360, topLabel: `${v.id}, read from the image`, bottomLabel: `Library spectrum, ${v.library.name || v.inchikey14}` }) : spectrum(v.query, { width: 1100 })}
         <div class="legend sp16"><span><i style="background:var(--ink)"></i>Read from the image</span><span><i style="background:var(--violet)"></i>Measured library spectrum</span><span><span class="dot d-l1"></span>Matched peak</span></div>
-        ${v.library ? "" : `<p class="small sp16">${esc(v.reason)}</p>`}</div>
-      <div style="display:grid;gap:16px">
-        <div class="card stat"><div class="k"><span class="dot d-l1"></span>Cosine similarity</div><div class="v" ${v.score == null ? "" : `data-count="${v.score}" data-dp="2"`}>${v.score == null ? "n/a" : "0.00"}</div><div class="s">1.00 is identical</div></div>
-        <div class="card stat"><div class="k">Peaks matched</div><div class="v"><span data-count="${(v.pairs || []).length}">0</span> <small>of ${v.query.length}</small></div><div class="s">within 0.07 m/z</div></div>
-        <div class="card stat"><div class="k">Named by Library 1 so far</div><div class="v" data-count="${s.lib1}">0</div></div>
-      </div></div>`;
+        ${v.library ? "" : `<p class="small sp16">${esc(v.reason)}</p>`}</div>`;
   }
   const L = v.ladder || [], top = (v.ranked || [])[0], all = L.length ? L[0].n : 0;
-  return `${head}<div class="detail sp24">
-    <div style="display:grid;gap:16px">
-      <div class="card white"><div class="title">Candidates that fit the precursor mass${v.observed_mz ? `, m/z <span class="mono">${v.observed_mz}</span>` : ""}</div>
+  return `${head}<div class="grid3 sp32">
+      ${tile(`<span class="dot d-l2"></span>Survive at 10 ppm`, `<span data-count="${L.length ? L[L.length - 1].n : 0}">0</span><small> of ${n(all)}</small>`, "candidates with the right mass")}
+      ${top ? tile("Intensity explained", `<span data-count="${pc(top.explained)}">0</span><small>%</small>`, `${top.matched} observed ${top.matched === 1 ? "peak" : "peaks"} explained by predicted fragments`) : tile("Intensity explained", "n/a", "no candidate survives 10 ppm")}
+      ${tile(`Named by Library 2${sofar}`, `<span data-count="${s.lib2}">0</span>`, `of ${n(s.spectra)} spectra`)}
+    </div>
+    <div class="grid-l2 sp16">
+      <div class="card white"><div class="title">Candidates that fit the precursor${v.observed_mz ? `, m/z <span class="mono">${v.observed_mz}</span>` : ""}</div>
         <div class="ladder sp24">${L.map((x, i) => `<span class="lb">${x.ppm == null ? "All candidates" : `within ${n(x.ppm)} ppm`}</span><div class="track"><div class="fill" data-w="${all ? Math.max(1.5, (100 * x.n) / all) : 0}" data-delay="${i * 260}" style="${x.ppm == null ? "background:var(--ash)" : ""}"></div></div><span class="n" data-count="${x.n}" data-delay="${i * 260}">0</span>`).join("")}</div></div>
       ${top ? `<div class="card white"><div class="row between"><span class="title">Best candidate <span class="mono">${esc(top.candidate_id)}</span>, ${esc(top.formula)}</span><span class="small">as ${esc(top.adduct)}</span></div>
-        <div class="sp16">${fragments(v.observed, top.predicted, top.matched_mz)}</div>
-        <div class="legend sp8"><span><i style="background:var(--ink)"></i>Explained peak</span><span><i style="background:var(--ash)"></i>Unexplained</span><span><i style="background:var(--ember)"></i>Predicted fragment</span></div></div>` : ""}
-    </div>
-    <div style="display:grid;gap:16px">
-      <div class="card stat"><div class="k"><span class="dot d-l2"></span>Survive at 10 ppm</div><div class="v"><span data-count="${L.length ? L[L.length - 1].n : 0}">0</span> <small>of ${n(all)}</small></div></div>
-      ${top ? `<div class="card stat"><div class="k">Intensity explained</div><div class="v"><span data-count="${pc(top.explained)}">0</span><small>%</small></div><div class="s">${top.matched} observed ${top.matched === 1 ? "peak" : "peaks"} explained by predicted fragments</div></div>` : `<div class="card"><p class="small">No candidate survives 10 ppm.</p></div>`}
-      <div class="card stat"><div class="k">Named by Library 2 so far</div><div class="v" data-count="${s.lib2}">0</div></div>
-    </div></div>`;
+        <div class="sp16">${fragments(v.observed, top.predicted, top.matched_mz, { width: 680, height: 240 })}</div>
+        <div class="legend sp8"><span><i style="background:var(--ink)"></i>Explained peak</span><span><i style="background:var(--ash)"></i>Unexplained</span><span><i style="background:var(--ember)"></i>Predicted fragment</span></div></div>` : `<div class="note"><span class="tag">No candidate</span><p>Nothing in the candidate list has this precursor mass within 10 ppm.</p></div>`}
+    </div>`;
 }
 
 // ------------------------------------------------------------------ results
