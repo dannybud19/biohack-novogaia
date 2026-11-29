@@ -102,6 +102,23 @@ The remaining 25% is judged by hand from the repository and the video, in four e
 
 ## How to reproduce our submission
 
+**Short version.** From a clean checkout, with the challenge data in `data/`:
+
+```bash
+brew install tesseract        # Debian/Ubuntu: apt install tesseract-ocr
+uv sync
+uv run python -m biohack
+```
+
+That rebuilds every file in `submission_files/` from the images in `data/spectra_images/`, however
+many are there. Docking is skipped by default, because it needs Modal or a conda environment with
+Vina, so `targets.csv` and `poses/` are left exactly as submitted and everything else is
+regenerated. A few images take a couple of minutes; all 1,545 take about 45 minutes, nearly all of
+it Library 1. No stage uses the network unless you ask for `--modal` or `--collect`.
+
+The rest of this section is detail.
+
+
 Needs [uv](https://docs.astral.sh/uv/) and the Tesseract OCR binary. We used **Tesseract 5.5.5**; other
 versions may read some characters differently. The challenge data goes in `data/` as supplied.
 
