@@ -61,6 +61,127 @@ function rings(cv) {
   return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", size); };
 }
 
+// the start page's story, on a 14 s loop: peaks rise from a spectrum, their tops gather into the molecule,
+// and the molecule flies into the protein's pocket. Benzamidine in trypsin, PDB 3PTB, so the pocket is real.
+const STORY_T = 14;
+function story(hero, svg, box, beats, d, ctl) {
+  const NS = "http://www.w3.org/2000/svg";
+  const mk = (tag, attrs, parent = svg) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent.appendChild(e); return e; };
+  const ease = (x) => { x = Math.min(1, Math.max(0, x)); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+  const clamp = (x) => Math.min(1, Math.max(0, x));
+  const lerp = (a, b, f) => a + (b - a) * f;
+  svg.innerHTML = "";
+  const axis = mk("line", { class: "s-axis" });
+  const scan = mk("line", { class: "s-scan" });
+  const trail = mk("path", { class: "s-trail" });
+  const ring = mk("circle", { class: "s-ring", r: 0 });
+  const bars = d.peaks.map(() => mk("line", { class: "s-bar" }));
+  const top3 = [...d.peaks.keys()].sort((a, b) => d.peaks[b][1] - d.peaks[a][1]).slice(0, 3);
+  const labels = top3.map((i) => mk("text", { class: "s-mz" }));
+  top3.forEach((i, k) => (labels[k].textContent = d.peaks[i][0].toFixed(2)));
+  const bonds = d.bonds.map(([, , o]) => [mk("line", { class: "s-bond" }), o === 2 ? mk("line", { class: "s-bond" }) : null]);
+  const atoms = d.atoms.map(([, , el]) => {
+    const g = mk("g", {});
+    mk("circle", { class: el === "C" ? "s-c" : "s-het", r: el === "C" ? 3.2 : 9 }, g);
+    if (el !== "C") { const t = mk("text", { class: "s-el" }, g); t.textContent = el; }
+    return g;
+  });
+  const formula = mk("text", { class: "s-formula" });
+  formula.textContent = `${d.formula}, ${d.name}`;
+  const named = mk("text", { class: "s-named" });
+  named.textContent = `in ${d.protein}'s pocket`;
+  const lis = [...beats.children];
+
+  let L = null;
+  const layout = () => {
+    const hr = hero.getBoundingClientRect(), br = box.getBoundingClientRect();
+    L = { x: br.left - hr.left, y: br.top - hr.top, w: br.width, h: br.height, hw: hr.width, hh: hr.height };
+    svg.setAttribute("width", hr.width); svg.setAttribute("height", hr.height);
+  };
+  layout();
+  // molecule layout in the panel
+  const xs = d.atoms.map((a) => a[0]), ys = d.atoms.map((a) => a[1]);
+  const bw = Math.max(...xs) - Math.min(...xs) || 1, bh = Math.max(...ys) - Math.min(...ys) || 1, mx = (Math.max(...xs) + Math.min(...xs)) / 2, my = (Math.max(...ys) + Math.min(...ys)) / 2;
+
+  let cycle = -1, P = null, shown = false, raf = 0;
+  const t0 = performance.now();
+  const frame = (now, fixed) => {
+    const T = fixed != null ? fixed : ((now - t0) / 1000) % STORY_T;
+    const c = fixed != null ? 0 : Math.floor((now - t0) / 1000 / STORY_T);
+    if (c !== cycle) { cycle = c; P = null; if (shown) { ctl.clearLigand(); ctl.resume(); shown = false; } }
+    const x0 = L.x + 8, x1 = L.x + L.w - 8, base = L.y + L.h - 22, H = L.h - 56;
+    const sx = (mz) => lerp(x0, x1, (mz - 30) / 105);
+    const tops = d.peaks.map(([mz, h], i) => [sx(mz), base - h * H * ease((T - 0.3 - i * 0.28) / 0.6)]);
+    // 1. read: bars rise, a scan line passes
+    const mG = ease((T - 4.2) / 1.8);                                       // how far the peaks have become atoms
+    const off = 1 - mG;
+    axis.setAttribute("x1", x0 - 4); axis.setAttribute("x2", x1 + 4); axis.setAttribute("y1", base); axis.setAttribute("y2", base);
+    axis.style.opacity = clamp(T / 0.4) * off;
+    const sc = clamp((T - 0.3) / 2.6);
+    scan.setAttribute("x1", lerp(x0, x1, sc)); scan.setAttribute("x2", lerp(x0, x1, sc)); scan.setAttribute("y1", base - H - 6); scan.setAttribute("y2", base);
+    scan.style.opacity = T > 0.3 && T < 3.1 ? 0.6 : 0;
+    bars.forEach((b, i) => {
+      const [x, y] = tops[i];
+      b.setAttribute("x1", x); b.setAttribute("x2", x); b.setAttribute("y1", base); b.setAttribute("y2", lerp(base, y, off));
+      b.style.opacity = off;
+    });
+    labels.forEach((t, k) => { const [x, y] = tops[top3[k]]; t.setAttribute("x", x); t.setAttribute("y", y - 8); t.style.opacity = clamp((T - 2.6) / 0.5) * off; });
+    // 2. identify: tops travel to atom positions; bonds draw in
+    const s = Math.min((L.w - 90) / bw, (L.h - 80) / bh, 40), C = [L.x + L.w / 2, L.y + L.h / 2 - 8];
+    let f = 0;
+    if (T >= 8.2) {
+      if (!P) { ctl.pause(); const r = ctl.screenOf(d.centre), hr = hero.getBoundingClientRect(); P = [r.x - hr.left, r.y - hr.top]; }   // 3Dmol answers in window coordinates
+      f = ease((T - 8.2) / 1.7);
+    }
+    const shrink = 1 - 0.7 * f, cx = P ? lerp(C[0], P[0], f) : C[0], cy = P ? lerp(C[1], P[1], f) - Math.sin(f * Math.PI) * 60 : C[1];
+    const pos = d.atoms.map(([ax, ay], i) => {
+      const A = [cx + (ax - mx) * s * shrink, cy - (ay - my) * s * shrink];
+      const m = ease((T - 4.2 - i * 0.07) / 1.6);
+      const [bx, by] = tops[i % tops.length];
+      return [lerp(bx, A[0], m), lerp(by, A[1], m), m];
+    });
+    const molFade = (1 - clamp((f - 0.72) / 0.28)) * clamp((T - 3.9) / 0.3);
+    atoms.forEach((g, i) => {
+      const [x, y, m] = pos[i];
+      g.setAttribute("transform", `translate(${x},${y}) scale(${lerp(0.7, 1, m) * (0.55 + 0.45 * shrink)})`);
+      g.style.opacity = molFade;
+    });
+    const k = ease((T - 6.0) / 0.9);
+    bonds.forEach(([l1, l2], j) => {
+      const [a, b] = d.bonds[j], [ax, ay] = pos[a], [bx2, by2] = pos[b];
+      const len = Math.hypot(bx2 - ax, by2 - ay) || 1, nx = -(by2 - ay) / len * 3.2 * shrink, ny = (bx2 - ax) / len * 3.2 * shrink;
+      [[l1, 0], [l2, 1]].forEach(([l, o]) => {
+        if (!l) return;
+        l.setAttribute("x1", ax + nx * o); l.setAttribute("y1", ay + ny * o); l.setAttribute("x2", lerp(ax, bx2, k) + nx * o); l.setAttribute("y2", lerp(ay, by2, k) + ny * o);
+        l.style.opacity = k > 0 ? molFade : 0;
+      });
+    });
+    formula.setAttribute("x", C[0]); formula.setAttribute("y", L.y + L.h + 4);
+    formula.style.opacity = clamp((T - 6.6) / 0.5) * (1 - clamp((T - 8.2) / 0.4));
+    // 3. bind: a dashed arc to the pocket, then the pocket answers
+    if (P) {
+      trail.setAttribute("d", `M${C[0]},${C[1]} Q${(C[0] + P[0]) / 2},${Math.min(C[1], P[1]) - 120} ${P[0]},${P[1]}`);
+      trail.style.opacity = clamp((T - 8.2) / 0.3) * (1 - clamp((T - 12.6) / 0.8));
+      trail.style.clipPath = `inset(0 ${(1 - f) * 100}% 0 0)`;
+      if (f > 0.82 && !shown) { ctl.showLigand(d.sdf, d.pocket); shown = true; }
+      const pulse = ((T - 9.6) % 1.6) / 1.6;
+      ring.setAttribute("cx", P[0]); ring.setAttribute("cy", P[1]); ring.setAttribute("r", 12 + 34 * pulse);
+      ring.style.opacity = T > 9.6 && T < 12.8 ? 0.8 * (1 - pulse) : 0;
+      named.setAttribute("x", P[0] + 30); named.setAttribute("y", P[1] - 26);
+      named.style.opacity = clamp((T - 9.8) / 0.5) * (1 - clamp((T - 12.8) / 0.5));
+    } else { trail.style.opacity = 0; ring.style.opacity = 0; named.style.opacity = 0; }
+    if (T >= 13.4 && shown && fixed == null) { ctl.clearLigand(); ctl.resume(); shown = false; }
+    const beat = T < 4 ? 0 : T < 8.2 ? 1 : 2;
+    lis.forEach((li, i) => { li.classList.toggle("on", i === beat); li.querySelector("s").style.width = i === beat ? `${100 * clamp(beat === 0 ? T / 4 : beat === 1 ? (T - 4) / 4.2 : (T - 8.2) / 5.8)}%` : "0"; });
+    if (fixed == null) raf = requestAnimationFrame(frame);
+  };
+  const onResize = () => { layout(); P = null; };
+  window.addEventListener("resize", onResize);
+  const still = parseFloat((location.hash.match(/story=([\d.]+)/) || [])[1]);   // #/?story=9 holds one moment, for screenshots
+  if (REDUCE || !isNaN(still)) frame(0, isNaN(still) ? 11 : still); else raf = requestAnimationFrame(frame);
+  return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); };
+}
+
 async function viewStart() {
   const s = await api("/api/state");
   if (s.run_state === "running") { location.hash = "#/run"; return; }
@@ -81,15 +202,23 @@ async function viewStart() {
           ${s.example.n ? `<button class="btn ghost lg" id="example">Try the example</button>` : ""}
         </div>
         <p class="tiny sp16" id="note">${s.tesseract ? "" : "Tesseract isn't installed, so real runs stop at reading"}</p>
+        <div class="story-box" id="storyBox"></div>
+        <ol class="beats" id="beats">${["Read the peaks", "Name the molecule", "Find what it binds"].map((t, i) => `<li><b>0${i + 1}</b>${t}<i><s></s></i></li>`).join("")}</ol>
       </div>
-      <span class="hero-cap tiny">Trypsin, PDB 3PTB, public domain</span>
+      <svg class="story" id="story" aria-hidden="true"></svg>
+      <span class="hero-cap tiny">Illustration: benzamidine in trypsin, PDB 3PTB, public domain</span>
     </section>
     ${s.runs.length ? `${rule(1)}<div class="row between sp24"><h2 class="heading">Open a run</h2><span class="tag">${n(s.runs.length)} on this machine</span></div>
       <div class="runs sp24">${s.runs.slice(0, 6).map((x) => `<button class="run" data-run="${esc(x.name)}"><span class="tag ${x.kind}">${kind(x)}</span>
         <span class="big-n">${n(x.images)}</span><span class="small">images</span><span class="tiny">${esc(x.name.slice(6, 8))}/${esc(x.name.slice(4, 6))} ${esc(x.name.slice(9, 11))}:${esc(x.name.slice(11, 13))}</span></button>`).join("")}</div>` : ""}`;
   onLeave(rings(document.getElementById("rings")));
   const molEl = document.getElementById("heroMol");
-  window.Mol3D.hero(molEl, "/api/hero.pdb").then((h) => { if (!h) return; if (!document.body.contains(molEl)) return window.Mol3D.dispose(h); onLeave(() => window.Mol3D.dispose(h)); });
+  Promise.all([window.Mol3D.hero(molEl, "/api/hero.pdb"), api("/api/hero/story")]).then(([h, d]) => {
+    if (!h) return;
+    if (!document.body.contains(molEl)) return window.Mol3D.dispose(h);
+    onLeave(() => window.Mol3D.dispose(h));
+    if (d && d.atoms) onLeave(story(molEl.parentElement, document.getElementById("story"), document.getElementById("storyBox"), document.getElementById("beats"), d, h));
+  });
 
   const note = (t) => (document.getElementById("note").textContent = t);
   const go = async (body) => {

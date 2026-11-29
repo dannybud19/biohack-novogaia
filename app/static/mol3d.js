@@ -147,7 +147,8 @@
     const map = {};                                            // an explicit colour per atom: surfaces honour a map, not a function
     atoms.forEach((a) => (map[a.serial] = tone(a)));
     const scheme = { prop: "serial", map };
-    v.setStyle({ model }, { cartoon: { colorscheme: scheme, thickness: 0.55, width: 1.6 } });     // the ribbons carry the shape
+    const base = () => v.setStyle({ model }, { cartoon: { colorscheme: scheme, thickness: 0.55, width: 1.6 } });
+    base();                                                                                          // the ribbons carry the shape
     v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 0.38, colorscheme: scheme }, { model }); // a coloured haze around them
     v.setViewStyle({ style: "outline", color: "#6f7d4a", width: 0.02 });
     v.zoomTo({ model });
@@ -165,7 +166,21 @@
     const up = () => { if (drag) { drag = null; spin(true); } };
     el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
     spin(true);
-    return { viewer: v, pause() { spin(false); }, resume() { spin(true); } };
+    let lig = null;
+    return {
+      viewer: v, pause() { spin(false); }, resume() { spin(true); },
+      // where a point of the protein lands on screen, in window coordinates
+      screenOf([x, y, z]) { const p = v.modelToScreen({ x, y, z }); return { x: p.x, y: p.y }; },
+      showLigand(sdf, pocket) {
+        const keys = new Set(pocket.map(([c, r]) => `${c}:${r}`)), inP = (a) => keys.has(`${(a.chain || "").trim()}:${a.resi}`);
+        v.setStyle({ model, predicate: inP }, { cartoon: { color: POCKET, thickness: 0.7, width: 1.8 } });
+        v.addStyle({ model, predicate: inP, not: { atom: ["N", "C", "O"] } }, { stick: { radius: 0.18, colorscheme: POCKET_STICKS } });
+        lig = v.addModel(sdf, "sdf");
+        v.setStyle({ model: lig }, { stick: { radius: 0.3, colorscheme: ELEM }, sphere: { scale: 0.34, colorscheme: ELEM } });
+        v.render();
+      },
+      clearLigand() { if (lig) { v.removeModel(lig); lig = null; } base(); v.render(); },
+    };
   }
 
   function dispose(c) { try { (c && (c.viewer || c)).clear(); } catch (e) { /* already gone */ } }
