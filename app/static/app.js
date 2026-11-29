@@ -440,7 +440,7 @@ async function viewResults() {
     <div class="grid4 sp40">
       <div class="card stat"><div class="k">Spectra read</div><div class="v" data-count="${s.spectra}">0</div><div class="s">${n(s.images)} images, ${n(s.stacked)} stacked</div></div>
       <div class="card stat"><div class="k">Molecules named</div><div class="v" data-count="${named}">0</div>
-        ${r.example ? `<div class="s">from the example's answer key</div>` : `<div class="bar"><span style="flex:${l1 || 0.0001};background:var(--violet)"></span><span style="flex:${l2 || 0.0001};background:var(--ember)"></span></div><div class="legend sp8"><span><span class="dot d-l1"></span>Library 1 ${l1}</span><span><span class="dot d-l2"></span>Library 2 ${l2}</span></div>`}</div>
+        ${r.example ? `<div class="s">from the example's answer key</div>` : `<div class="bar"><span style="flex:${l1 || 0.0001};background:var(--violet)"></span><span style="flex:${l2 || 0.0001};background:var(--ember)"></span></div><div class="legend sp8"><span><span class="dot d-l1"></span><b>${n(l1)}</b>&nbsp;Library 1</span><span><span class="dot d-l2"></span><b>${n(l2)}</b>&nbsp;Library 2</span></div>`}</div>
       <div class="card stat"><div class="k">Proteins with a binder</div><div class="v"><span data-count="${withGuess}">0</span> <small>of 5</small></div><div class="s">${r.binding.has_rows ? "ranked picks from docking" : "no docking yet"}</div></div>
       <div class="card stat"><div class="k">Peak recall</div><div class="v">${e ? `<span data-count="${pc(e.recall)}">0</span><small>%</small>` : `<small>not measured</small>`}</div>
         <div class="s">${e ? `${pc(e.precision)}% precision on ${n(e.n_charts)} test charts` : ""}</div></div>
@@ -451,7 +451,7 @@ async function viewResults() {
 
     ${rule(1)}<div class="row between sp24"><h2 class="heading">Binders</h2><span class="tag">Click a protein to explore it</span></div>
     <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
-      <button class="pcard" data-t="${t.id}" aria-label="Explore protein ${t.id.replace("target_", "")}"><div class="pview" id="pc${i}"></div><span class="explore">Explore</span><div class="pn">Protein ${t.id.replace("target_", "")}${r.proteins_from && r.proteins_from[t.id] ? `<span class="tiny" style="display:block;letter-spacing:0">stand-in, PDB ${esc(r.proteins_from[t.id])}</span>` : ""}</div>
+      <button class="pcard" data-t="${t.id}" aria-label="Explore protein ${t.id.replace("target_", "")}"><div class="pview" id="pc${i}"></div><span class="explore">Explore</span><div class="pn">Protein <span class="fig">${t.id.replace("target_", "")}</span>${r.proteins_from && r.proteins_from[t.id] ? `<span class="tiny" style="display:block;letter-spacing:0">stand-in, PDB ${esc(r.proteins_from[t.id])}</span>` : ""}</div>
         ${t.picks.length ? t.picks.map((p) => { const m = r.molecules.find((x) => x.id === p.spectrum_id); const c = m && m.candidates[0];
           return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b><span class="f">${c ? esc(c.formula) : ""}</span></div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
       </button>`).join("")}</div>
@@ -514,14 +514,14 @@ async function openExplorer(r, target, pickId) {
     <div class="ex-stage"><div id="ex3d" class="ex3d"></div>
       <div class="ex-controls">
         <div class="seg" data-g="style">${[["cartoon", "Cartoon"], ["surface", "Surface"], ["sticks", "Sticks"]].map(([k, l]) => `<button data-v="${k}" class="${k === "cartoon" ? "on" : ""}">${l}</button>`).join("")}</div>
-        <div class="seg" data-g="colour">${[["position", "Chain position"], ["ss", "Secondary structure"], ["chain", "Chain"]].map(([k, l]) => `<button data-v="${k}" class="${k === "position" ? "on" : ""}">${l}</button>`).join("")}</div>
+        <div class="seg" data-g="colour">${[["wash", "Overview"], ["position", "Chain position"], ["ss", "Secondary structure"], ["chain", "Chain"]].map(([k, l]) => `<button data-v="${k}" class="${k === "wash" ? "on" : ""}">${l}</button>`).join("")}</div>
         <button class="btn sm" id="exPocket">Focus pocket</button><button class="btn sm ghost" id="exReset">Reset view</button>
       </div>
       <div class="ex-legend" id="exLegend"></div>
       <p class="ex-hint tiny">Drag to turn, scroll to zoom, hover a residue for its name, click one to inspect it</p>
     </div>
     <aside class="ex-panel">
-      <div class="row between"><h2 class="heading">Protein ${target.replace("target_", "")}</h2><button class="btn sm ghost" id="exClose" aria-label="Close">Close <kbd>esc</kbd></button></div>
+      <div class="row between"><h2 class="heading">Protein <span class="fig">${target.replace("target_", "")}</span></h2><button class="btn sm ghost" id="exClose" aria-label="Close">Close <kbd>esc</kbd></button></div>
       <div class="grid2 sp24" id="exStats"></div>
       <div class="sp24"><div class="row between"><span class="title">Pocket</span><span class="tiny" id="exPocketMeta"></span></div><div class="row sp16" id="exResidues"></div></div>
       <div class="card sp24" id="exPicked" hidden></div>
@@ -570,7 +570,8 @@ async function openExplorer(r, target, pickId) {
   const legend = () => {
     const on = (g) => el.querySelector(`[data-g="${g}"] .on`).dataset.v;
     const c = on("colour");
-    el.querySelector("#exLegend").innerHTML = (c === "position"
+    el.querySelector("#exLegend").innerHTML = (c === "wash" ? `<span>Shaded by region, as on the start page</span>`
+      : c === "position"
       ? `<span>Start of chain</span><span class="ramp" style="background:linear-gradient(90deg,${window.Mol3D.RAMP.join(",")})"></span><span>End</span>`
       : c === "ss" ? `<span><i style="background:${window.Mol3D.SS.h}"></i>Helix</span><span><i style="background:${window.Mol3D.SS.s}"></i>Sheet</span><span><i style="background:${window.Mol3D.SS.c}"></i>Loop</span>`
       : `<span>One colour per chain</span>`) + `<span><i style="background:${window.Mol3D.POCKET}"></i>Pocket</span>${d.pose ? `<span><i style="background:#3a3632"></i>Docked binder</span>` : ""}`;

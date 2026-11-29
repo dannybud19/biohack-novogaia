@@ -5,10 +5,10 @@
 //   Mol3D.molecule(el, sdfText, { spin, scale })
 (() => {
   const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  // a soft ramp along each chain, N to C: lavender, sand, peach
-  const RAMP = [[185, 192, 239], [232, 220, 198], [244, 185, 161]];
-  const SS = { h: "#eba58c", s: "#97b9d3", c: "#d9d3cc" };
-  const CHAINS = ["#b9c0ef", "#f4b9a1", "#a9cbb7", "#e8d49a", "#d3b5e5", "#9fc7d8"];
+  // one palette with the start page: warm yellow, through green, to blue; the pocket stays orange
+  const RAMP = [[255, 222, 84], [222, 236, 112], [150, 210, 136], [124, 190, 242]];          // along each chain, N to C
+  const SS = { h: "#f2cf4a", s: "#7cbde6", c: "#b9d98c" };                                    // helix, sheet, loop
+  const CHAINS = ["#f2d66a", "#9fd08a", "#7cbde6", "#e3e07a", "#b7dca2", "#a8cde6"];
   const POCKET = "#ff6a3d";
   const POCKET_STICKS = { prop: "elem", map: { C: "#e0571f", N: "#4057d6", O: "#c41f1f", S: "#d4a20a" } };
   const ELEM = { prop: "elem", map: { C: "#3a3632", N: "#4a63e8", O: "#ff5a1f", S: "#e0a80a", P: "#e0a80a", F: "#2fb36b", Cl: "#2fb36b", Br: "#8a4b2a", I: "#6a4ce2", H: "#ffffff" } };
@@ -19,12 +19,19 @@
   };
 
   // nomouse: a viewer that should not steal the page's scroll wheel (thumbnails, the hero)
+  const WASH = [[255, 222, 84], [250, 240, 112], [204, 232, 118], [136, 208, 140], [124, 190, 242]];
+  const wash = (t) => {
+    const k = Math.min(1, Math.max(0, t)) * (WASH.length - 1), i = Math.min(WASH.length - 2, Math.floor(k)), f = k - i;
+    return hex(WASH[i].map((v, j) => v + (WASH[i + 1][j] - v) * f));
+  };
   const viewer = (el, nomouse = false) => window.$3Dmol.createViewer(el, { backgroundColor: "white", backgroundAlpha: 0, antialias: true, nomouse });
 
   async function protein(el, s, { compact = false, interactive = false, onPick = null } = {}) {
     const res = await fetch(`/api/protein/${s.target}.pdb`);
     if (!res.ok) { el.innerHTML = `<div class="empty-plot">No structure file</div>`; return null; }
     const v = viewer(el, compact);                       // thumbnails: no wheel zoom, the click opens the explorer
+    v.enableFog(false);                                  // fog fades the far side to grey
+    v.setViewStyle({ style: "outline", color: "#6f7d4a", width: 0.02 });
     const model = v.addModel(await res.text(), "pdb");
     const atoms = model.selectedAtoms({});
     const span = {};                                     // residue range per chain, for the ramp
@@ -34,9 +41,18 @@
     const inPocket = (a) => pocketSet.has(`${(a.chain || "").trim()}:${a.resi}`) || pocketSet.has(`:${a.resi}`);
     const pocketSel = { model, predicate: inPocket };
     const all = { model };
-    let colour = "position", style = "cartoon", label = null, spinning = false;
+    let colour = "wash", style = "cartoon", label = null, spinning = false;
+    // the start page's wash: a smooth field across the protein, so the colours read as regions, not noise
+    const cen = atoms.reduce((m, a) => [m[0] + a.x / atoms.length, m[1] + a.y / atoms.length, m[2] + a.z / atoms.length], [0, 0, 0]);
+    const RR = Math.max(...atoms.map((a) => Math.hypot(a.x - cen[0], a.y - cen[1], a.z - cen[2]))) || 1;
+    const washOf = (a) => {
+      const dx = a.x - cen[0], dy = a.y - cen[1], dz = a.z - cen[2], r = Math.hypot(dx, dy, dz) / RR;
+      const side = ((dx * 0.55 + dy * 0.62 + dz * 0.56) / RR + 1) / 2;
+      return wash(0.08 + 0.7 * Math.pow(side, 1.6) + 0.3 * Math.pow(r, 3));
+    };
 
     const colourOf = (a) => {
+      if (colour === "wash") return washOf(a);
       if (colour === "ss") return SS[a.ss] || SS.c;
       if (colour === "chain") return CHAINS[chainIx[a.chain] % CHAINS.length];
       const [lo, hi] = span[a.chain];
@@ -123,11 +139,6 @@
 
 
   // the start-page protein: a translucent surface washed yellow to green to blue, loops drawn through it
-  const WASH = [[255, 222, 84], [250, 240, 112], [204, 232, 118], [136, 208, 140], [124, 190, 242]];
-  const wash = (t) => {
-    const k = Math.min(1, Math.max(0, t)) * (WASH.length - 1), i = Math.min(WASH.length - 2, Math.floor(k)), f = k - i;
-    return hex(WASH[i].map((v, j) => v + (WASH[i + 1][j] - v) * f));
-  };
   // the start page's protein. Every structure is centred on the origin as it loads, so a swap keeps it in place.
   async function hero(el, url) {
     const v = viewer(el, true);
