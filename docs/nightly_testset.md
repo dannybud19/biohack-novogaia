@@ -194,3 +194,11 @@ Accuracy (honest) in each plausible scenario, and each threshold's worst shortfa
 | **worst shortfall** | 3.1 pts | 1.3 pts | 0.5 pts | 3.0 pts | 8.3 pts |
 
 **Recommended threshold: 0.7.** It has the smallest worst-case shortfall (0.5 points) across the scenarios above (the 25% Library 1 mix is left out because the real-score comparison puts the real share at 57% or more). On the pooled equal mix the best single value is 0.7; with the leak it would be 0.8. Trust the honest figures: the leak puts the exact image spectrum in the library, which rewards trusting Library 1 more than it deserves when the answer is not there. 0.6 would lose up to 1.3 points. 0.8 would lose up to 3.0 points.
+
+## The precursor fallback: measured and rejected
+
+Library 2 has an optional fallback for the case where the precursor mass printed on the image excludes every candidate: instead of giving up, it ranks candidates by fragment evidence alone, requiring at least one matched fragment and refusing to call a tie between structures. It sounded like free recall, so we measured it on this same test set, with and without the flag, over both the full and leave-one-spectrum-out searches.
+
+It loses accuracy. Merged honest accuracy falls from **44.9% to 41.4%**, and on the spectra that print a precursor from **56.0% to 51.0%**. Spectra with no printed precursor are unaffected, necessarily: the fallback only fires when a reported precursor window empties the candidate list. What it does is turn no-calls into calls, and most of those calls are wrong — the confidently-wrong failure the merge threshold exists to limit. A blank row costs one molecule; a wrong row that looks like a call is worse, because nothing downstream knows to distrust it.
+
+So the fallback ships as `--precursor-fallback`, **off by default**, and the submitted run does not use it. Per-spectrum results for this comparison are in `outputs/fallback_eval/` (gitignored). These figures were computed from those files, not by `biohack.nightly_testset`, so a regenerated report will drop this section — re-add it if you rebuild the report.

@@ -100,6 +100,64 @@ The remaining 25% is judged by hand from the repository and the video, in four e
 
 ---
 
+## Our approach
+
+**Reading the images.** Panels are found geometrically, where a long vertical axis meets a long
+horizontal one, so a stacked image gives several. The x-axis is calibrated by OCR of the printed tick
+numbers, with a robust line fit that needs at least 3 agreeing ticks, else it borrows the calibration of
+a panel with the same x extent. Each bar is measured as the run of ink rising from the baseline, and
+intensities are normalised to the tallest bar rather than to the y-axis maximum, which often extends
+past 100. Estimated m/z is then snapped to the printed peak labels where an image has them, read both
+upright and rotated. Headers are OCR'd per panel and parsed by regex; only fields actually printed on
+the picture are written out.
+
+On the full set this read all 1,545 images into 2,000 spectra and 62,057 peaks in 120 s, with no image
+failing to give peaks and no empty panels. Two runs of the same code give a byte-identical MGF. On the
+six invented example images provided with the challenge it recovers 86% of peaks at 93% precision.
+
+**Identifying the molecules.** Two searches run over the extracted spectra. Library 1 is a cosine
+search of the reference library in `data/ms_database/`, with a 0.02 precursor window where the image
+printed one, a 0.07 fragment tolerance, an ion-mode rule, and candidates ranked per molecule rather
+than per spectrum. Library 2 covers the molecules with no spectrum at all: it scores the 1,500
+structures in `data/candidates/` by predicted fragments, ranking on precursor mass where the image
+printed one and on fragment matches where it did not. The merge takes Library 1 when its score reaches
+the 0.7 threshold, else the Library 2 call, else Library 1's best guess anyway, so a row is rarely
+left blank.
+
+Across the 2,000 spectra that gives 1,196 confident Library 1 calls, 433 from Library 2, 370 Library 1
+best guesses below the threshold, and 1 no-call, for 1,850 distinct molecules. The per-spectrum source
+and score are in `outputs/pipeline/structures_sources.csv`.
+
+**How accurate that is.** We measured it on 22,000 held-out library spectra per library, each one a
+different molecule, degraded to look like the images. Library 1 gets 95.7% right when the source
+spectrum is left in the library and 50.1% once that spectrum is removed. Those two numbers bound the
+real Library 1 figure, depending on whether a given image's own spectrum is in `data/ms_database/`,
+which we cannot tell from the picture. Library 2 gets 51.7%,
+split 70.5% where the image printed a precursor mass and 8.3% where it did not: without a mass to
+filter on, ranking by predicted fragments alone is weak. Merged at the 0.7 threshold the pipeline is
+44.9% honest, and 0.7 is the value with the smallest worst-case shortfall across the mixes we tested.
+We also measured a precursor fallback, which ranks by fragments when the printed precursor excludes
+every candidate, and rejected it: merged accuracy fell from 44.9% to 41.4%, so it ships as an opt-in
+flag that is off. The full tables, thresholds and caveats are in `docs/nightly_testset.md`.
+
+**Picking the binders.** Rather than trust the fast prefilter, we re-docked the whole shortlist at
+AutoDock Vina exhaustiveness 16: 1,528 molecules into all five pockets, 7,640 molecule-target pairs,
+plus 96 of the molecules the shortlist had excluded. Five ranking rules were then applied to those
+scores — raw Vina score, floored ligand efficiency, one target per molecule, Vinardo rescoring, and
+both-agree — and the 15 submitted picks are their consensus; the `reason` column of
+`src/biohack/manual_picks.csv` records how many of the five back each pick.
+
+The margins deserve stating plainly. On all five targets third place is separated from fourth by less
+than 0.5 kcal/mol, and the margins deciding our own picks run from 0.01 to 0.18 kcal/mol, against a
+stated Vina error of about 2 kcal/mol. Repeat seeds show the scores are reproducible to 0.01 kcal/mol,
+but reproducible is not accurate, and changing the scoring function moves 9 of the 15 slots. So the
+rank order within a target is not a result, and these are predicted binders, not measured ones.
+`docs/nightly_docking.md` has the rule-by-rule comparison.
+
+**Seeing it work.** `uv run python -m app` opens a local viewer on the pipeline: add images, read them,
+run both library searches, and look at the results. It imports the team's own matching code so the
+numbers agree with the pipeline's, binds to `127.0.0.1`, and makes no network calls.
+
 ## How to reproduce our submission
 
 **Short version.** From a clean checkout, with the challenge data in `data/`:
@@ -114,7 +172,7 @@ That rebuilds every file in `submission_files/` from the images in `data/spectra
 many are there. Docking is skipped by default, because it needs Modal or a conda environment with
 Vina; `targets.csv` and `poses/` are rebuilt from the consensus binder picks in
 `src/biohack/manual_picks.csv` and the matching poses in `assets/consensus_poses/`, and everything
-else is regenerated. A few images take a couple of minutes; all 1,545 take about 45 minutes, nearly all of
+else is regenerated. A few images take a couple of minutes; all 1,545 take about 3 hours, nearly all of
 it Library 1. No stage uses the network unless you ask for `--modal` or `--collect`.
 
 The rest of this section is detail.
@@ -169,7 +227,7 @@ efficiency, one target per molecule, Vinardo rescoring, and both-agree (Vina and
 `reason` column records how many of the five rules agree on each pick. See `docs/nightly_docking.md`
 for the re-dock and the rule-by-rule comparison.
 
-A full run without docking takes about 45 minutes on an 18-core laptop: 2 for the images, about 37
+A full run without docking takes about 3 hours on an 18-core laptop: 2 minutes for the images, about 2.9 hours
 for Library 1 (one process; spectra with no printed precursor are compared with the whole library),
 and a few for Library 2, which runs in parallel. Intermediate files and logs go in `outputs/pipeline/`.
 Only `--modal` and `--collect` use the network.
