@@ -32,9 +32,8 @@ const SRC_DOT = { "Library 1": "d-l1", "Library 2": "d-l2", "Answer key": "d-key
 
 // ------------------------------------------------------------------ start: a protein in contour rings, from a public PDB entry
 function rings(cv) {
-  // dashed contour lines that breathe around the protein, and a few glowing points drifting past
+  // dashed contour lines that breathe around the protein
   const g = cv.getContext("2d"), dpr = window.devicePixelRatio || 1;
-  const DOTS = [[-2.5, 0.62, 1], [-1.95, 0.45, 0.6], [-0.6, 0.58, 0.7], [0.15, 0.66, 0.75], [0.62, 0.5, 1.25], [2.6, 0.55, 0.6], [-2.95, 0.3, 0.55]];
   let raf = 0, W = 0, H = 0;
   const size = () => { W = cv.clientWidth; H = cv.clientHeight; cv.width = W * dpr; cv.height = H * dpr; };
   const frame = (now) => {
@@ -55,16 +54,6 @@ function rings(cv) {
       }
       g.stroke();
     }
-    g.setLineDash([]);
-    DOTS.forEach(([a, rr, s], i) => {
-      const ang = a + 0.05 * Math.sin(t * 0.3 + i), x = cx + Math.cos(ang) * m * rr * 1.12, y = cy + Math.sin(ang) * m * rr * 0.9 + 6 * Math.sin(t * 0.6 + i * 1.7);
-      const halo = g.createRadialGradient(x, y, 0, x, y, 18 * s);
-      halo.addColorStop(0, "rgba(150,196,230,.55)"); halo.addColorStop(1, "rgba(150,196,230,0)");
-      g.fillStyle = halo; g.beginPath(); g.arc(x, y, 18 * s, 0, 7); g.fill();
-      const core = g.createRadialGradient(x - s, y - s, 0, x, y, 5.5 * s);
-      core.addColorStop(0, "#fbe57a"); core.addColorStop(1, "#ecbf22");
-      g.fillStyle = core; g.beginPath(); g.arc(x, y, 5 * s, 0, 7); g.fill();
-    });
     if (!REDUCE) raf = requestAnimationFrame(frame);
   };
   size(); frame(performance.now());
