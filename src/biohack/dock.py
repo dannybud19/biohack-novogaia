@@ -597,12 +597,13 @@ def write_targets_csv(path: str | Path, picks: dict[int, list[str]]) -> None:
     """Write up to three distinct spectrum ids per target, ranks from 1.
 
     The column order and the consecutive ranks are what
-    ``biohack.evaluate_submission`` insists on.
+    ``biohack.evaluate_submission`` insists on. Lines end in LF, like the
+    submitted targets.csv, so a rerun can reproduce it byte for byte.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.writer(stream)
+        writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(TARGET_COLUMNS)
         for target_id in sorted(picks):
             seen: set[str] = set()

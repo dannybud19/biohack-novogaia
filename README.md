@@ -112,8 +112,9 @@ uv run python -m biohack
 
 That rebuilds every file in `submission_files/` from the images in `data/spectra_images/`, however
 many are there. Docking is skipped by default, because it needs Modal or a conda environment with
-Vina, so `targets.csv` and `poses/` are left exactly as submitted and everything else is
-regenerated. A few images take a couple of minutes; all 1,545 take about 45 minutes, nearly all of
+Vina; `targets.csv` and `poses/` are rebuilt from the consensus binder picks in
+`src/biohack/manual_picks.csv` and the matching poses in `assets/consensus_poses/`, and everything
+else is regenerated. A few images take a couple of minutes; all 1,545 take about 45 minutes, nearly all of
 it Library 1. No stage uses the network unless you ask for `--modal` or `--collect`.
 
 The rest of this section is detail.
@@ -138,7 +139,7 @@ The stages, each reading the files of the one before. Every stage has a `--skip-
 | 4 merge | `biohack.__main__` | `submission_files/structures.csv` |
 | 5 ligands | `biohack.ligand_mapping`, one id per distinct structure | `outputs/docking_handoff/ligands.csv`, `ligand_map.csv` |
 | 6 dock | `biohack.modal_dock` (AutoDock Vina into the five pockets) | `outputs/docking.csv`, `outputs/docking_results/` |
-| 7 targets | `biohack.__main__`, from this run's docking | `submission_files/targets.csv`, `submission_files/poses/` |
+| 7 targets | `biohack.__main__`, from `manual_picks.csv` and this run's docking | `submission_files/targets.csv`, `submission_files/poses/` |
 | 8 evaluate | `biohack.evaluate_submission` | its report, `outputs/evaluation/` |
 
 The merge takes Library 1 when its score reaches `--threshold`, else a Library 2 candidate, else
@@ -149,15 +150,24 @@ and `openbabel`; Vina has no pip wheel. So it has three modes:
 
 | Mode | Command adds | What happens |
 |---|---|---|
-| default | nothing | Docking is skipped. `targets.csv` and the poses are left exactly as they are |
+| default | nothing | Docking is skipped. `targets.csv` and the poses come from `manual_picks.csv` and `assets/consensus_poses/` (below); without them they are left exactly as they are |
 | run | `--modal` | Docks the whole shortlist on Modal and waits for it (hours), then installs the picks and poses |
 | fetch | `--collect` | Downloads a finished run's results from the Modal volume, docks nothing, installs them |
 
 Results are installed only when they are complete and make a valid `targets.csv`; otherwise nothing
 changes. If `src/biohack/manual_picks.csv` exists (`target_id,spectrum_id,rank`, extra columns such
 as a reason allowed), its picks take the ranks they name and docking fills the rest. It is checked
-first (at most 3 per target, only spectrum ids in `spectra.mgf`) and applied whenever new docking
-results are installed. `--docking-label smoke` fetches the 5-molecule test run instead of the full one.
+first (at most 3 per target, only spectrum ids in `spectra.mgf`) and applied on every run, with or
+without new docking results. If `assets/consensus_poses/target_<n>.sdf` holds a pose of exactly the
+picked spectra for all five targets, those poses are installed too; otherwise this run's docking
+poses are, or with no new docking the existing poses are left alone. `--docking-label smoke` fetches
+the 5-molecule test run instead of the full one.
+
+**The binder picks.** The 15 picks in `src/biohack/manual_picks.csv` are the consensus of five ranking
+rules applied to the full exhaustiveness-16 re-dock of the shortlist: raw Vina score, floored ligand
+efficiency, one target per molecule, Vinardo rescoring, and both-agree (Vina and Vinardo); the
+`reason` column records how many of the five rules agree on each pick. See `docs/nightly_docking.md`
+for the re-dock and the rule-by-rule comparison.
 
 A full run without docking takes about 45 minutes on an 18-core laptop: 2 for the images, about 37
 for Library 1 (one process; spectra with no printed precursor are compared with the whole library),

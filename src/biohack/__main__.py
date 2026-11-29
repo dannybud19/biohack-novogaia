@@ -14,7 +14,9 @@ Stages, each reading the previous stage's files:
     5 ligands    -> outputs/docking_handoff/ligands.csv, ligand_map.csv     (biohack.ligand_mapping)
     6 dock       skipped by default; --modal runs it on Modal, --collect fetches a finished run
                  -> outputs/docking.csv, outputs/docking_results/          (biohack.modal_dock)
-    7 targets    this run's docking picks, src/biohack/manual_picks.csv on top if present
+    7 targets    src/biohack/manual_picks.csv if present (every run), this run's docking
+                 picks filling any open ranks; poses from assets/consensus_poses/ if they
+                 match the manual picks, else from this run's docking
                  -> submission_files/targets.csv, poses/
     8 evaluate   check the submission files                       (biohack.evaluate_submission)
 
@@ -60,6 +62,8 @@ DOCKING_CSV = Path("outputs/docking.csv")                     # every scored mol
 STAGED = Path("outputs/docking_results")                      # targets.csv and poses from docking
 HANDOFF_AUDIT = Path("outputs/evaluation/binder_handoff_audit.csv")
 MANUAL_PICKS = Path("src/biohack/manual_picks.csv")           # optional human override
+# Poses of the manual picks: the tracked copy first, the old gitignored location as a fallback.
+CONSENSUS_POSES = (Path("assets/consensus_poses"), Path("outputs/consensus_poses"))
 MODAL_APP = Path(__file__).with_name("modal_dock.py")
 RESULTS_VOLUME = "biohack-docking-results"                    # modal_dock.RESULTS
 
@@ -395,20 +399,58 @@ def layer_picks(docking: dict[int, list[str]],
     return layered
 
 
-def stage_targets(docked: bool) -> None:
-    """Install this run's docking picks, with any manual picks on top, and its poses.
+def pose_titles(path: Path) -> list[str]:
+    """The title line (spectrum id) of every record in an SDF file, in file order."""
+    records = path.read_text().split("$$$$")
+    return [record.lstrip("\r\n").splitlines()[0].strip()
+            for record in records if record.strip()]
 
-    Only when docking ran or was collected in this same run. Otherwise an
-    existing targets.csv and existing poses are left exactly as they are.
+
+def matching_consensus_poses(picks: dict[int, list[str]]) -> Path | None:
+    """The first CONSENSUS_POSES folder holding, for every target, a pose of exactly its picks.
+
+    assets/consensus_poses/ is tracked, so a fresh checkout has it;
+    outputs/consensus_poses/ is read only if the tracked copy is absent or does not match.
     """
-    if not docked:
-        note = (f"; {MANUAL_PICKS} is applied only with new docking results (--collect or --modal)"
-                if MANUAL_PICKS.exists() else "")
-        print(f"no new docking results: {TARGETS} and {POSES}/ left as they are{note}", flush=True)
+    for folder in CONSENSUS_POSES:
+        if not folder.is_dir():
+            continue
+        problem = None
+        for target in TARGET_IDS:
+            path = folder / f"target_{target}.sdf"
+            if not path.is_file():
+                problem = f"{path} is missing"
+            elif sorted(pose_titles(path)) != sorted(picks.get(target, [])):
+                problem = f"{path} does not hold exactly the picks for target {target}"
+            if problem:
+                break
+        if problem is None:
+            return folder
+        print(f"warning: {problem}; poses in {folder}/ not installed", flush=True)
+    return None
+
+
+def stage_targets(docked: bool) -> None:
+    """Install the binder picks and their poses.
+
+    src/biohack/manual_picks.csv, if present, is applied on every run: its
+    picks take the ranks they name and this run's docking, if any, fills the
+    rest. Poses come from assets/consensus_poses/ (else outputs/) when manual picks are
+    applied and that folder holds a pose of exactly the picks for every
+    target; otherwise from this run's docking. With neither manual picks nor
+    new docking results, targets.csv and the poses are left exactly as they are.
+    """
+    if not docked and not MANUAL_PICKS.exists():
+        print(f"no new docking results and no {MANUAL_PICKS}: "
+              f"{TARGETS} and {POSES}/ left as they are", flush=True)
         return
     known = {s.meta["TITLE"] for s in read_mgf(SPECTRA)}
     manual = read_manual_picks(known)
-    picks = layer_picks(read_docking_picks(STAGED / "targets.csv"), manual)
+    docking = read_docking_picks(STAGED / "targets.csv") if docked else {}
+    picks = layer_picks(docking, manual)
+    pose_dir = matching_consensus_poses(picks) if manual is not None else None
+    if pose_dir is None and docked:
+        pose_dir = STAGED / "poses"
     temporary = TARGETS.with_name(TARGETS.name + ".tmp")
     dock.write_targets_csv(temporary, picks)
     try:
@@ -417,16 +459,20 @@ def stage_targets(docked: bool) -> None:
         temporary.unlink(missing_ok=True)
         raise StageError(f"the combined picks make an invalid targets.csv: {error}") from error
     temporary.replace(TARGETS)
-    poses = 0
-    for target in TARGET_IDS:
-        source = STAGED / "poses" / f"target_{target}.sdf"
-        _replace_file(source, POSES / source.name)
-        poses += source.read_text().count("$$$$")
     chosen = sum(len(sids) for sids in picks.values())
     by_hand = sum(len(ranks) for ranks in (manual or {}).values())
     origin = f", {by_hand} from {MANUAL_PICKS}" if manual is not None else ""
-    print(f"targets: {chosen} picks in {TARGETS}{origin}; {poses} docked poses in {POSES}/",
-          flush=True)
+    if pose_dir is None:
+        print(f"targets: {chosen} picks in {TARGETS}{origin}; no matching poses to install, "
+              f"{POSES}/ left as it is", flush=True)
+        return
+    poses = 0
+    for target in TARGET_IDS:
+        source = pose_dir / f"target_{target}.sdf"
+        _replace_file(source, POSES / source.name)
+        poses += source.read_text().count("$$$$")
+    print(f"targets: {chosen} picks in {TARGETS}{origin}; {poses} poses from {pose_dir}/ "
+          f"in {POSES}/", flush=True)
 
 
 # --------------------------------------------------------------------------- 8 evaluate
