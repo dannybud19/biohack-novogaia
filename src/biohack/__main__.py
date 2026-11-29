@@ -18,7 +18,6 @@ The stage modules belong to their owners; this file only calls them. No network 
 from __future__ import annotations
 
 import argparse
-import contextlib
 import csv
 import json
 import os
@@ -30,6 +29,7 @@ from pathlib import Path
 
 from biohack import extract, library2, run_library1
 from biohack.library import read_mgf
+from biohack.pipeline_workers import run_library2_chunk
 
 EXTRACTED = extract.OUT
 SPECTRA = extract.MGF
@@ -141,15 +141,6 @@ def _write_library2_input(skip: set[str], chunks: int) -> list[Path]:
     return folders
 
 
-def _library2_chunk(folder: str) -> tuple[str, int, int]:
-    """Run Gerald's matcher on one chunk; its per-spectrum notes go to a log file."""
-    folder = Path(folder)
-    output = folder.with_suffix(".csv")
-    with open(folder.with_suffix(".log"), "w") as log, contextlib.redirect_stderr(log):
-        panels, no_calls = library2.run_csv(library2.CANDIDATES_PATH, folder, output)
-    return str(output), panels, no_calls
-
-
 def stage_library2(threshold: float, workers: int) -> None:
     """Run Library 2 on every spectrum without a confident Library 1 match."""
     library1 = read_rows(LIBRARY1_CSV)
@@ -158,7 +149,7 @@ def stage_library2(threshold: float, workers: int) -> None:
     rows, panels, no_calls = [], 0, 0
     if folders:
         with ProcessPoolExecutor(workers) as pool:
-            for output, n, missed in pool.map(_library2_chunk, map(str, folders)):
+            for output, n, missed in pool.map(run_library2_chunk, map(str, folders)):
                 rows += list(read_rows(Path(output)).values())
                 panels += n
                 no_calls += missed
