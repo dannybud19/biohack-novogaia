@@ -554,8 +554,14 @@ def hero_story() -> dict:
     lig = [l for l in lines if l.startswith("HETATM") and l[17:20] == "BEN"]
     xyz = lambda l: (float(l[30:38]), float(l[38:46]), float(l[46:54]))
     lig_xyz = [xyz(l) for l in lig]
-    pocket = sorted({(l[21].strip(), int(l[22:26])) for l in lines if l.startswith("ATOM")
-                     and min(sum((a - b) ** 2 for a, b in zip(xyz(l), q)) for q in lig_xyz) < 4.5 ** 2}, key=lambda x: x[1])
+    near: dict = {}                                   # residue -> (name, closest approach to the ligand in Å)
+    for l in lines:
+        if l.startswith("ATOM"):
+            dist = min(sum((a - b) ** 2 for a, b in zip(xyz(l), q)) for q in lig_xyz) ** 0.5
+            key = (l[21].strip(), int(l[22:26]))
+            if dist < 4.5 and dist < near.get(key, ("", 99))[1]:
+                near[key] = (l[17:20].title(), round(dist, 2))
+    pocket = sorted(near.items(), key=lambda kv: kv[1][1])
     pose = Chem.MolFromPDBBlock("\n".join(lig) + "\nEND\n", removeHs=False)
     pose = AllChem.AssignBondOrdersFromTemplate(Chem.MolFromSmiles(smiles), pose)
     mol = Chem.MolFromSmiles(smiles)
@@ -576,7 +582,7 @@ def hero_story() -> dict:
            "atoms": [[round(conf.GetAtomPosition(i).x, 3), round(conf.GetAtomPosition(i).y, 3), a.GetSymbol()] for i, a in enumerate(mol.GetAtoms())],
            "bonds": [[b.GetBeginAtomIdx(), b.GetEndAtomIdx(), int(b.GetBondTypeAsDouble())] for b in mol.GetBonds()],
            "centre": [round(sum(c[i] for c in lig_xyz) / len(lig_xyz), 3) for i in range(3)],
-           "pocket": [[c, r] for c, r in pocket], "sdf": Chem.MolToMolBlock(pose) + "$$$$\n"}
+           "pocket": [[c, r, name, dist] for (c, r), (name, dist) in pocket], "sdf": Chem.MolToMolBlock(pose) + "$$$$\n"}
     MEMO["story"] = out
     return out
 

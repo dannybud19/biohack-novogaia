@@ -73,8 +73,9 @@ function story(hero, svg, box, beats, d, ctl) {
   svg.innerHTML = "";
   const axis = mk("line", { class: "s-axis" });
   const scan = mk("line", { class: "s-scan" });
-  const trail = mk("path", { class: "s-trail" });
-  const ring = mk("circle", { class: "s-ring", r: 0 });
+  const lead = mk("polyline", { class: "s-lead", pathLength: 1 });
+  const halo = mk("circle", { class: "s-halo", r: 20 });
+  const dot = mk("circle", { class: "s-dot", r: 4.5 });
   const bars = d.peaks.map(() => mk("line", { class: "s-bar" }));
   const top3 = [...d.peaks.keys()].sort((a, b) => d.peaks[b][1] - d.peaks[a][1]).slice(0, 3);
   const labels = top3.map((i) => mk("text", { class: "s-mz" }));
@@ -88,8 +89,47 @@ function story(hero, svg, box, beats, d, ctl) {
   });
   const formula = mk("text", { class: "s-formula" });
   formula.textContent = `${d.formula}, ${d.name}`;
-  const named = mk("text", { class: "s-named" });
-  named.textContent = `in ${d.protein}'s pocket`;
+  // the callout: a dot on the pocket, a leader out to clear space, three lines of label
+  const near = d.pocket.slice(0, 3).map((x) => `${x[2]}${x[1]}`);
+  const label = document.createElement("div");
+  label.className = "callout";
+  label.innerHTML = `<span class="tag">Binding site</span><b>Seated in ${esc(d.protein)}'s pocket</b>
+    <span>Lined by ${near.slice(0, -1).join(", ")} and ${near[near.length - 1]}, ${d.pocket.length} residues within 4.5 Å. Crystal pose from PDB ${esc(d.pdb)}.</span>`;
+  hero.appendChild(label);
+  const M = window.Motion;
+  let calloutOn = false, breathe = null;
+  const callout = (on, instant) => {
+    if (on === calloutOn) return;
+    calloutOn = on;
+    if (breathe) { breathe.stop(); breathe = null; }
+    if (on) {
+      // the label sits in the clear column on the right, under the short description; the leader runs out to it
+      const right = (L.hw + Math.min(L.hw, 1280)) / 2 - 48, lx = right - 300, ly = 232, mid = ly + 58;
+      lead.setAttribute("points", `${P[0]},${P[1]} ${lx - 56},${mid} ${lx - 14},${mid}`);
+      label.style.left = `${lx}px`; label.style.top = `${ly}px`;
+      [halo, dot].forEach((c) => { c.setAttribute("cx", P[0]); c.setAttribute("cy", P[1]); });
+    }
+    if (instant || !M || REDUCE) {
+      dot.style.transform = halo.style.transform = on ? "scale(1)" : "scale(0)";
+      halo.style.opacity = on ? 0.3 : 0; dot.style.opacity = on ? 1 : 0;
+      lead.style.strokeDashoffset = on ? 0 : 1;
+      [...label.children].forEach((x) => { x.style.opacity = on ? 1 : 0; x.style.transform = "none"; });
+      label.style.opacity = on ? 1 : 0;
+      return;
+    }
+    if (on) {
+      label.style.opacity = 1;
+      M.animate(dot, { scale: [0, 1], opacity: [0, 1] }, { type: "spring", bounce: 0.45, duration: 0.6 });
+      M.animate(halo, { scale: [0, 1], opacity: [0, 0.3] }, { type: "spring", bounce: 0.2, duration: 0.9 });
+      M.animate(lead, { strokeDashoffset: [1, 0] }, { duration: 0.7, delay: 0.25, ease: [0.22, 1, 0.36, 1] });
+      M.animate([...label.children], { opacity: [0, 1], y: [10, 0] }, { type: "spring", bounce: 0.15, duration: 0.7, delay: M.stagger(0.08, { startDelay: 0.6 }) });
+      setTimeout(() => { if (calloutOn) breathe = M.animate(halo, { scale: [1, 1.4, 1], opacity: [0.3, 0.12, 0.3] }, { duration: 2.6, repeat: Infinity, ease: "easeInOut" }); }, 900);
+    } else {
+      M.animate([...label.children], { opacity: 0, y: -6 }, { duration: 0.3, ease: "easeIn" });
+      M.animate(lead, { strokeDashoffset: 1 }, { duration: 0.45, ease: [0.64, 0, 0.78, 0] });
+      M.animate([dot, halo], { scale: 0, opacity: 0 }, { duration: 0.35, delay: 0.2, ease: "easeIn" });
+    }
+  };
   const lis = [...beats.children];
 
   let L = null;
@@ -108,7 +148,7 @@ function story(hero, svg, box, beats, d, ctl) {
   const frame = (now, fixed) => {
     const T = fixed != null ? fixed : ((now - t0) / 1000) % STORY_T;
     const c = fixed != null ? 0 : Math.floor((now - t0) / 1000 / STORY_T);
-    if (c !== cycle) { cycle = c; P = null; if (shown) { ctl.clearLigand(); ctl.resume(); shown = false; } }
+    if (c !== cycle) { cycle = c; callout(false, true); P = null; if (shown) { ctl.clearLigand(); ctl.resume(); shown = false; } }
     const x0 = L.x + 8, x1 = L.x + L.w - 8, base = L.y + L.h - 22, H = L.h - 56;
     const sx = (mz) => lerp(x0, x1, (mz - 30) / 105);
     const tops = d.peaks.map(([mz, h], i) => [sx(mz), base - h * H * ease((T - 0.3 - i * 0.28) / 0.6)]);
@@ -160,26 +200,21 @@ function story(hero, svg, box, beats, d, ctl) {
     formula.style.opacity = clamp((T - 6.6) / 0.5) * (1 - clamp((T - 8.2) / 0.4));
     // 3. bind: a dashed arc to the pocket, then the pocket answers
     if (P) {
-      trail.setAttribute("d", `M${C[0]},${C[1]} Q${(C[0] + P[0]) / 2},${Math.min(C[1], P[1]) - 120} ${P[0]},${P[1]}`);
-      trail.style.opacity = clamp((T - 8.2) / 0.3) * (1 - clamp((T - 12.6) / 0.8));
-      trail.style.clipPath = `inset(0 ${(1 - f) * 100}% 0 0)`;
       if (f > 0.82 && !shown) { ctl.showLigand(d.sdf, d.pocket); shown = true; }
-      const pulse = ((T - 9.6) % 1.6) / 1.6;
-      ring.setAttribute("cx", P[0]); ring.setAttribute("cy", P[1]); ring.setAttribute("r", 12 + 34 * pulse);
-      ring.style.opacity = T > 9.6 && T < 12.8 ? 0.8 * (1 - pulse) : 0;
-      named.setAttribute("x", P[0] + 30); named.setAttribute("y", P[1] - 26);
-      named.style.opacity = clamp((T - 9.8) / 0.5) * (1 - clamp((T - 12.8) / 0.5));
-    } else { trail.style.opacity = 0; ring.style.opacity = 0; named.style.opacity = 0; }
+      if (f >= 1 && T < 12.9) callout(true, fixed != null);
+      if (T >= 12.9) callout(false, fixed != null);
+    }
     if (T >= 13.4 && shown && fixed == null) { ctl.clearLigand(); ctl.resume(); shown = false; }
     const beat = T < 4 ? 0 : T < 8.2 ? 1 : 2;
     lis.forEach((li, i) => { li.classList.toggle("on", i === beat); li.querySelector("s").style.width = i === beat ? `${100 * clamp(beat === 0 ? T / 4 : beat === 1 ? (T - 4) / 4.2 : (T - 8.2) / 5.8)}%` : "0"; });
     if (fixed == null) raf = requestAnimationFrame(frame);
   };
-  const onResize = () => { layout(); P = null; };
-  window.addEventListener("resize", onResize);
   const still = parseFloat((location.hash.match(/story=([\d.]+)/) || [])[1]);   // #/?story=9 holds one moment, for screenshots
-  if (REDUCE || !isNaN(still)) frame(0, isNaN(still) ? 11 : still); else raf = requestAnimationFrame(frame);
-  return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); };
+  const held = REDUCE || !isNaN(still) ? (isNaN(still) ? 11 : still) : null;
+  const onResize = () => { layout(); P = null; callout(false, true); if (held != null) frame(0, held); };
+  window.addEventListener("resize", onResize);
+  if (held != null) frame(0, held); else raf = requestAnimationFrame(frame);
+  return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); if (breathe) breathe.stop(); label.remove(); };
 }
 
 async function viewStart() {

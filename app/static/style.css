@@ -109,9 +109,15 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 .story .s-het { fill: var(--eggshell); }
 .story .s-el { font: 600 13px var(--sans); fill: #4a63e8; text-anchor: middle; dominant-baseline: central; }
 .story .s-formula { font: 300 20px var(--display); fill: var(--ink); text-anchor: middle; }
-.story .s-trail { fill: none; stroke: var(--ink); stroke-width: 1.2; stroke-dasharray: 3 5; }
-.story .s-ring { fill: none; stroke: #ff6a3d; stroke-width: 1.2; stroke-dasharray: 3 3; }
-.story .s-named { font: 300 22px var(--display); fill: var(--ink); paint-order: stroke; stroke: var(--eggshell); stroke-width: 6px; stroke-linejoin: round; }
+.story .s-lead { fill: none; stroke: var(--ink); stroke-width: 1; stroke-dasharray: 1; stroke-dashoffset: 1; }
+.story .s-dot, .story .s-halo { transform-box: fill-box; transform-origin: center; transform: scale(0); }
+.story .s-dot { fill: #ff6a3d; stroke: var(--eggshell); stroke-width: 2; }
+.story .s-halo { fill: #ff6a3d; opacity: 0; }
+.callout { position: absolute; z-index: 5; width: 300px; display: grid; gap: 10px; justify-items: start; pointer-events: none; }
+.callout > * { opacity: 0; }
+.callout .tag { height: 26px; padding: 0 12px; font-size: 12px; border-color: #ff6a3d; color: #c9461c; }
+.callout b { font: 300 26px/1.15 var(--display); letter-spacing: -.005em; }
+.callout span:last-child { font-size: 12.5px; line-height: 1.5; color: var(--smoke); }
 
 /* section rule: dotted, square ends, a numbered ring in the middle */
 .rule { position: relative; height: 26px; background: radial-gradient(circle, #b9b2a4 .75px, transparent 1.05px) 0 50% / 6px 4px repeat-x; }
