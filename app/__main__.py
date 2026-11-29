@@ -998,7 +998,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             f = (STATIC / path[len("/static/"):]).resolve()
             if STATIC.resolve() in f.parents and f.is_file():
-                ctype = {".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".txt": "text/plain"}.get(f.suffix, "application/octet-stream")
+                ctype = {".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".txt": "text/plain", ".woff2": "font/woff2"}.get(f.suffix, "application/octet-stream")
                 return self._send(f.read_bytes(), ctype + "; charset=utf-8")
         if path.startswith("/img/"):
             f = (CFG["images"] or Path(".")) / Path(path[5:]).name     # basename only: no path escapes
@@ -1048,6 +1048,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send((text.rstrip() + "\n$$$$\n").encode(), "text/plain") if text else self._send(b"", "text/plain", 404)
         if path == "/api/hero":
             return self._json(hero())
+        if path == "/api/hero.pdb":                  # a public PDB entry, so the hero never shows challenge data
+            f = Path(__file__).parent / "synthetic" / "proteins" / "3PTB.pdb"
+            keep = ("HELIX", "SHEET", "ATOM", "TER")
+            return self._send(("\n".join(l for l in f.read_text().splitlines() if l.startswith(keep)) + "\nEND\n").encode(), "text/plain; charset=utf-8")
         if path.startswith("/api/protein/"):
             t = path.rsplit("/", 1)[1]
             d = protein(t)

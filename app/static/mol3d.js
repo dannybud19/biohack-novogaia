@@ -18,12 +18,13 @@
     return hex(RAMP[i].map((v, j) => v + (RAMP[i + 1][j] - v) * f));
   };
 
-  const viewer = (el) => window.$3Dmol.createViewer(el, { backgroundColor: "white", backgroundAlpha: 0, antialias: true });
+  // nomouse: a viewer that should not steal the page's scroll wheel (thumbnails, the hero)
+  const viewer = (el, nomouse = false) => window.$3Dmol.createViewer(el, { backgroundColor: "white", backgroundAlpha: 0, antialias: true, nomouse });
 
   async function protein(el, s, { compact = false, interactive = false, onPick = null } = {}) {
     const res = await fetch(`/api/protein/${s.target}.pdb`);
     if (!res.ok) { el.innerHTML = `<div class="empty-plot">No structure file</div>`; return null; }
-    const v = viewer(el);
+    const v = viewer(el, compact);                       // thumbnails: no wheel zoom, the click opens the explorer
     const model = v.addModel(await res.text(), "pdb");
     const atoms = model.selectedAtoms({});
     const span = {};                                     // residue range per chain, for the ramp
@@ -120,6 +121,53 @@
     return { viewer: v, pause() { v.spin(false); }, resume() { if (!reduce) v.spin("y", 0.6); } };
   }
 
+
+  // the start-page protein: a translucent surface washed yellow to green to blue, loops drawn through it
+  const WASH = [[255, 222, 84], [250, 240, 112], [204, 232, 118], [136, 208, 140], [124, 190, 242]];
+  const wash = (t) => {
+    const k = Math.min(1, Math.max(0, t)) * (WASH.length - 1), i = Math.min(WASH.length - 2, Math.floor(k)), f = k - i;
+    return hex(WASH[i].map((v, j) => v + (WASH[i + 1][j] - v) * f));
+  };
+  async function hero(el, url) {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const v = viewer(el, true);
+    const model = v.addModel(await res.text(), "pdb");
+    const atoms = model.selectedAtoms({});
+    const c = atoms.reduce((m, a) => ({ x: m.x + a.x / atoms.length, y: m.y + a.y / atoms.length, z: m.z + a.z / atoms.length }), { x: 0, y: 0, z: 0 });
+    const R = Math.max(...atoms.map((a) => Math.hypot(a.x - c.x, a.y - c.y, a.z - c.z)));
+    // a smooth field fixed to the molecule: warm yellow on one side, through green, to blue on the far lobes
+    const axis = [0.55, 0.62, 0.56];
+    const tone = (a) => {
+      const dx = a.x - c.x, dy = a.y - c.y, dz = a.z - c.z, r = Math.hypot(dx, dy, dz) / R;
+      const side = ((dx * axis[0] + dy * axis[1] + dz * axis[2]) / R + 1) / 2;
+      return wash(0.08 + 0.7 * Math.pow(side, 1.6) + 0.3 * Math.pow(r, 3));
+    };
+    v.enableFog(false);                                        // fog fades the far side to white
+    const map = {};                                            // an explicit colour per atom: surfaces honour a map, not a function
+    atoms.forEach((a) => (map[a.serial] = tone(a)));
+    const scheme = { prop: "serial", map };
+    v.setStyle({ model }, { cartoon: { colorscheme: scheme, thickness: 0.4 } });
+    v.addSurface(window.$3Dmol.SurfaceType.SES, { opacity: 1, colorscheme: scheme }, { model });
+    v.setViewStyle({ style: "outline", color: "#6f7d4a", width: 0.02 });
+    v.zoomTo({ model });
+    v.zoom(1.08);
+    v.render();
+    // drag to turn; the wheel stays with the page
+    let drag = null, spinning = false;
+    const spin = (on) => { if (reduce) return; if (on !== spinning) { v.spin(on ? "y" : false, 0.12); spinning = on; } };
+    el.addEventListener("pointerdown", (e) => { drag = [e.clientX, e.clientY]; spin(false); el.setPointerCapture(e.pointerId); });
+    el.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      v.rotate((e.clientX - drag[0]) * 0.45, "y"); v.rotate((e.clientY - drag[1]) * 0.45, "x");
+      drag = [e.clientX, e.clientY]; v.render();
+    });
+    const up = () => { if (drag) { drag = null; spin(true); } };
+    el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up);
+    spin(true);
+    return { viewer: v, pause() { spin(false); }, resume() { spin(true); } };
+  }
+
   function dispose(c) { try { (c && (c.viewer || c)).clear(); } catch (e) { /* already gone */ } }
-  window.Mol3D = { protein, molecule, dispose, RAMP: RAMP.map(hex), SS, POCKET };
+  window.Mol3D = { protein, molecule, hero, dispose, RAMP: RAMP.map(hex), SS, POCKET };
 })();

@@ -27,61 +27,80 @@ function chrome({ example = false, synthetic = false, here = "" } = {}) {
 }
 const STATE_LABEL = { hit: "Hit", unsure: "Model unsure", no_signal: "No signal" };
 const REVIEW_LABEL = { not_reviewed: "Not reviewed", confirmed: "Confirmed", rejected: "Rejected", unsure: "Unsure" };
+const rule = (k) => `<div class="rule sp64"><span>${k}</span></div>`;
 const SRC_DOT = { "Library 1": "d-l1", "Library 2": "d-l2", "Answer key": "d-key" };
 
-// ------------------------------------------------------------------ start: three hero options, all drawn from the invented example set
-const HERO_MODES = [["fragments", "Fragments"], ["molecule", "3D molecule"], ["readout", "Readout"]];
+// ------------------------------------------------------------------ start: a protein in contour rings, from a public PDB entry
+function rings(cv) {
+  // dashed contour lines that breathe around the protein, and a few glowing points drifting past
+  const g = cv.getContext("2d"), dpr = window.devicePixelRatio || 1;
+  const DOTS = [[-2.5, 0.62, 1], [-1.95, 0.45, 0.6], [-0.6, 0.58, 0.7], [0.15, 0.66, 0.75], [0.62, 0.5, 1.25], [2.6, 0.55, 0.6], [-2.95, 0.3, 0.55]];
+  let raf = 0, W = 0, H = 0;
+  const size = () => { W = cv.clientWidth; H = cv.clientHeight; cv.width = W * dpr; cv.height = H * dpr; };
+  const frame = (now) => {
+    const t = now / 1000;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+    const cx = W / 2, cy = H * 0.56, m = Math.min(W * 0.6, H), N = 52, M = 180;
+    g.lineWidth = 0.8; g.setLineDash([1.6, 3.2]);
+    for (let k = 0; k < N; k++) {
+      const u = k / (N - 1), base = m * (0.2 + 0.52 * u);
+      g.strokeStyle = `rgba(64,66,54,${(0.34 * Math.pow(1 - u, 0.7)).toFixed(3)})`;
+      g.beginPath();
+      for (let j = 0; j <= M; j++) {
+        const th = (j / M) * Math.PI * 2;
+        const w = 0.05 * Math.sin(3 * th + 1.3 + t * 0.22 + u * 2.2) + 0.034 * Math.sin(5 * th - 0.7 - t * 0.16 + u * 3.1) + 0.016 * Math.sin(8 * th + t * 0.3 + u);
+        const r = base * (1 + w * (0.35 + u));
+        const x = cx + r * Math.cos(th) * 1.12, y = cy + r * Math.sin(th) * 0.9;
+        j ? g.lineTo(x, y) : g.moveTo(x, y);
+      }
+      g.stroke();
+    }
+    g.setLineDash([]);
+    DOTS.forEach(([a, rr, s], i) => {
+      const ang = a + 0.05 * Math.sin(t * 0.3 + i), x = cx + Math.cos(ang) * m * rr * 1.12, y = cy + Math.sin(ang) * m * rr * 0.9 + 6 * Math.sin(t * 0.6 + i * 1.7);
+      const halo = g.createRadialGradient(x, y, 0, x, y, 18 * s);
+      halo.addColorStop(0, "rgba(150,196,230,.55)"); halo.addColorStop(1, "rgba(150,196,230,0)");
+      g.fillStyle = halo; g.beginPath(); g.arc(x, y, 18 * s, 0, 7); g.fill();
+      const core = g.createRadialGradient(x - s, y - s, 0, x, y, 5.5 * s);
+      core.addColorStop(0, "#fbe57a"); core.addColorStop(1, "#ecbf22");
+      g.fillStyle = core; g.beginPath(); g.arc(x, y, 5 * s, 0, 7); g.fill();
+    });
+    if (!REDUCE) raf = requestAnimationFrame(frame);
+  };
+  size(); frame(performance.now());
+  window.addEventListener("resize", size);
+  return () => { cancelAnimationFrame(raf); window.removeEventListener("resize", size); };
+}
+
 async function viewStart() {
-  const [s, mols] = await Promise.all([api("/api/state"), api("/api/hero")]);
+  const s = await api("/api/state");
   if (s.run_state === "running") { location.hash = "#/run"; return; }
   chrome({ here: "" });
-  let mode = (location.hash.match(/hero=(fragments|molecule|readout)/) || [])[1] || localStorage.getItem("hero") || "fragments";
+  const kind = (x) => (x.kind === "real" ? "Real" : x.kind === "synthetic" ? "Synthetic" : "Example");
   $view.innerHTML = `
-    <section class="hero2">
-      <div class="row between"><div class="row" id="modes">${HERO_MODES.map(([k, l]) => `<button class="chip" data-mode="${k}">${l}</button>`).join("")}</div>
-        <span class="tiny" id="caption"></span></div>
-      <div id="stage" class="hero-stage"></div>
-      <div class="hero-copy">
-        <h1 class="display">Turn pictures of spectra<br>into molecules</h1>
-        <p class="lede">Read every peak, match two libraries, find the binder.</p>
-        <div class="row sp24">
+    <section class="hero3">
+      <canvas class="rings" id="rings"></canvas>
+      <div class="hero-mol" id="heroMol" title="Drag to turn"></div>
+      <div class="hero-in">
+        <div class="hero-top">
+          <h1 class="display xl">From spectrum to molecule,<br>and what it binds</h1>
+          <p class="aside">Reads every peak, matches two libraries, docks the binders. Runs on this machine.</p>
+        </div>
+        <div class="row sp32">
           <button class="btn fill lg" id="add">Add images</button>
           ${s.project.exists ? `<button class="btn lg" id="project">Project data, ${n(s.project.n)} images</button>` : ""}
           ${s.example.n ? `<button class="btn ghost lg" id="example">Try the example</button>` : ""}
         </div>
-        <p class="tiny sp16" id="note">Runs on this machine${s.tesseract ? "" : `. Tesseract isn't installed, so real runs stop at reading`}</p>
-        ${s.runs.length ? `<div class="sp24"><span class="small">Open a run</span><div class="row sp8">${s.runs.slice(0, 6).map((x) => `<button class="chip" data-run="${esc(x.name)}"><span class="dot" style="background:${x.kind === "real" ? "var(--good)" : x.kind === "synthetic" ? "var(--violet)" : "var(--ash)"}"></span>${x.kind === "real" ? "Real" : x.kind === "synthetic" ? "Synthetic" : "Example"}, ${n(x.images)} images <b>${esc(x.name.slice(4, 8))} ${esc(x.name.slice(9, 13))}</b></button>`).join("")}</div></div>` : ""}
+        <p class="tiny sp16" id="note">${s.tesseract ? "" : "Tesseract isn't installed, so real runs stop at reading"}</p>
       </div>
-    </section>`;
-  let i = 0, timer = 0, live = null;
-  const stage = document.getElementById("stage");
-  const draw = () => {
-    if (live) { window.Mol3D.dispose(live); live = null; }
-    document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("on", b.dataset.mode === mode));
-    if (!mols.length) { stage.innerHTML = `<div class="empty-plot">Example set not found</div>`; return; }
-    const m = mols[i % mols.length];
-    document.getElementById("caption").textContent = `Example ${m.id}, ${m.formula}, invented data`;
-    stage.classList.remove("in"); void stage.offsetWidth;
-    if (mode === "fragments") {
-      stage.innerHTML = `<div class="hero-split"><div>${window.Plots.molecule2d(m, { width: 440, height: 340 })}</div>
-        <div>${fragments(m.peaks, m.predicted, m.matched, { width: 620, height: 300, plain: true })}
-          <div class="legend sp8"><span><i style="background:var(--ink)"></i>Observed peak</span><span><i style="background:var(--ember)"></i>Predicted fragment</span><span><span class="dot d-l2"></span>Explained, ${m.matched.length} of ${m.peaks.length}</span></div></div></div>`;
-    } else if (mode === "molecule") {
-      stage.innerHTML = `<div class="hero-split"><div class="mol-big" id="molbig"></div><div>${spectrum(m.peaks, { width: 620, height: 300 })}
-        <div class="legend sp8"><span><i style="background:var(--ink)"></i>Example spectrum, ${esc(m.adduct)}</span></div></div></div>`;
-      if (m.sdf) live = window.Mol3D.molecule(document.getElementById("molbig"), m.sdf, { scale: 1.1 });
-    } else {
-      stage.innerHTML = `<div class="readout"><div class="readout-head"><span class="big mono" style="font-family:var(--display)">${esc(m.formula)}</span>
-        <div class="readout-mol">${window.Plots.molecule2d(m, { width: 240, height: 170 })}</div></div>
-        ${fragments(m.peaks, m.predicted, m.matched, { width: 1100, height: 280, plain: true })}</div>`;
-    }
-    stage.classList.add("in");
-  };
-  const next = () => { i++; draw(); };
-  draw();
-  timer = setInterval(next, 7000);
-  document.querySelectorAll("[data-mode]").forEach((b) => (b.onclick = () => { mode = b.dataset.mode; localStorage.setItem("hero", mode); clearInterval(timer); draw(); timer = setInterval(next, 7000); }));
-  onLeave(() => { clearInterval(timer); if (live) window.Mol3D.dispose(live); });
+      <span class="hero-cap tiny">Trypsin, PDB 3PTB, public domain</span>
+    </section>
+    ${s.runs.length ? `${rule(1)}<div class="row between sp24"><h2 class="heading">Open a run</h2><span class="tag">${n(s.runs.length)} on this machine</span></div>
+      <div class="runs sp24">${s.runs.slice(0, 6).map((x) => `<button class="run" data-run="${esc(x.name)}"><span class="tag ${x.kind}">${kind(x)}</span>
+        <span class="big-n">${n(x.images)}</span><span class="small">images</span><span class="tiny">${esc(x.name.slice(6, 8))}/${esc(x.name.slice(4, 6))} ${esc(x.name.slice(9, 11))}:${esc(x.name.slice(11, 13))}</span></button>`).join("")}</div>` : ""}`;
+  onLeave(rings(document.getElementById("rings")));
+  const molEl = document.getElementById("heroMol");
+  window.Mol3D.hero(molEl, "/api/hero.pdb").then((h) => { if (!h) return; if (!document.body.contains(molEl)) return window.Mol3D.dispose(h); onLeave(() => window.Mol3D.dispose(h)); });
 
   const note = (t) => (document.getElementById("note").textContent = t);
   const go = async (body) => {
@@ -215,8 +234,8 @@ async function viewResults() {
   const named = r.molecules.length, l1 = r.molecules.filter((m) => m.candidates[0].source === "Library 1").length, l2 = named - l1;
   const withGuess = r.binding.targets.filter((t) => t.picks.length).length;
   $view.innerHTML = `
-    <p class="small sp16">Results</p>
-    <h1 class="display sp8">${n(s.spectra)} spectra read,<br>${n(named)} molecules named</h1>
+    <span class="tag sp16">Results</span>
+    <h1 class="display sp24">${n(s.spectra)} spectra read,<br>${n(named)} molecules named</h1>
     <div class="grid4 sp40">
       <div class="card stat"><div class="k">Spectra read</div><div class="v" data-count="${s.spectra}">0</div><div class="s">${n(s.images)} images, ${n(s.stacked)} stacked</div></div>
       <div class="card stat"><div class="k">Molecules named</div><div class="v" data-count="${named}">0</div>
@@ -228,14 +247,14 @@ async function viewResults() {
     ${e ? `<details class="sp16" id="acc"><summary>Accuracy by image style${a.extractor_now && !a.extractor_now.startsWith(e.commit) ? ` (measured on extractor ${esc(e.commit)}, now ${esc(a.extractor_now)})` : ""}${a.top1 ? "" : ", molecule top-1 not measured yet"}</summary>
       <div class="card sp16">${styleBars(a.styles)}</div></details>` : ""}
 
-    <div class="row between sp64"><h2 class="heading">Binders</h2><span class="small">Click a protein to explore it</span></div>
+    ${rule(1)}<div class="row between sp24"><h2 class="heading">Binders</h2><span class="tag">Click a protein to explore it</span></div>
     <div class="proteins sp24" id="proteins">${r.binding.targets.map((t, i) => `
       <button class="pcard" data-t="${t.id}" aria-label="Explore protein ${t.id.replace("target_", "")}"><div class="pview" id="pc${i}"></div><span class="explore">Explore</span><div class="pn">Protein ${t.id.replace("target_", "")}${r.proteins_from && r.proteins_from[t.id] ? `<span class="tiny" style="display:block;letter-spacing:0">stand-in, PDB ${esc(r.proteins_from[t.id])}</span>` : ""}</div>
         ${t.picks.length ? t.picks.map((p) => { const m = r.molecules.find((x) => x.id === p.spectrum_id); const c = m && m.candidates[0];
           return `<div class="pick"><span class="r">${esc(p.rank)}</span>${c ? `<span class="dot ${SRC_DOT[c.source]}"></span>` : ""}<b>${esc(p.spectrum_id)}</b><span class="f">${c ? esc(c.formula) : ""}</span></div>`; }).join("") : `<div class="pick"><span class="f" style="margin:0">No guess yet</span></div>`}
       </button>`).join("")}</div>
 
-    <div class="row between sp64"><h2 class="heading">Molecules</h2><a class="btn sm" href="#/triage">Review all ${n(s.spectra)}</a></div>
+    ${rule(2)}<div class="row between sp24"><h2 class="heading">Molecules</h2><a class="btn sm" href="#/triage">Review all ${n(s.spectra)}</a></div>
     ${named ? `<div class="card white sp24" style="padding:12px 24px"><table><tbody>${r.molecules.map((m) => { const c = m.candidates[0]; return `<tr>
         <td style="width:110px"><a class="mono" href="#/spectrum/${encodeURIComponent(m.id)}">${esc(m.id)}</a></td>
         <td style="width:150px" class="mono">${esc(c.formula)}</td>
@@ -243,7 +262,7 @@ async function viewResults() {
         <td class="small" style="text-align:right">${c.source === "Library 1" && c.score != null ? `cosine ${c.score.toFixed(2)}` : c.source === "Library 2" ? "predicted fragments" : ""}</td></tr>`; }).join("")}</tbody></table></div>`
       : `<div class="card sp24" style="text-align:center;padding:48px"><p class="small">No library results yet</p></div>`}
 
-    <div class="row between sp64"><h2 class="heading">Submission</h2></div>
+    ${rule(3)}<div class="row between sp24"><h2 class="heading">Submission</h2></div>
     <div class="grid3 sp24">${r.checks.map((c) => `<div class="card"><div class="row"><span class="dot" style="background:var(--${c.ok ? "good" : "neutral"})"></span><span class="mono">${esc(c.name)}</span></div><div class="small sp8">${esc(c.detail)}</div></div>`).join("")}</div>
     <p class="tiny sp16">Rebuilt by the pipeline, never edited here. This run is in ${esc(r.run_dir)}/</p>`;
 
