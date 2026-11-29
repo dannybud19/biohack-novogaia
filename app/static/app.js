@@ -168,75 +168,16 @@ function story(hero, svg, box, beats, cap, first, ctl) {
   };
 
   let P = null, shown = false, raf = 0, t0 = performance.now(), busy = false, alive = true;
-  // between loops the backbone rearranges itself: the ribbons hand over to a tube along the backbone,
-  // drawn exactly where the 3D view has it on screen; the tube twists and refolds into the next protein's
-  // backbone, and the ribbons fade back in over it
-  const mc = document.createElement("canvas"), mg = mc.getContext("2d");
-  mc.className = "morph"; hero.appendChild(mc);
-  const sizeMorph = () => { const dpr = window.devicePixelRatio || 1; mc.width = L.hw * dpr; mc.height = L.hh * dpr; mc.style.width = `${L.hw}px`; mc.style.height = `${L.hh}px`; mg.setTransform(dpr, 0, 0, dpr, 0, 0); };
-  sizeMorph();
-  const TUBE = [[255, 222, 84], [214, 234, 116], [150, 210, 136], [124, 190, 242]];
-  const tubeAt = (u) => { const k = Math.min(TUBE.length - 2, Math.floor(u * (TUBE.length - 1))), r = u * (TUBE.length - 1) - k; return `rgb(${TUBE[k].map((v, j) => Math.round(v + (TUBE[k + 1][j] - v) * r)).join(",")})`; };
-  const N = 320;
-  const resample = (pts) => {
-    const n = pts.length, d = pts.slice(1).map((q, k) => Math.hypot(q[0] - pts[k][0], q[1] - pts[k][1]));
-    const med = [...d].sort((x, y) => x - y)[d.length >> 1] || 1, gap = d.map((x) => x > 2.6 * med);   // chain breaks
-    const at = (f) => { const k = Math.min(n - 2, Math.floor(f)), r = f - k; return [lerp(pts[k][0], pts[k + 1][0], r), lerp(pts[k][1], pts[k + 1][1], r)]; };
-    const fs = [...Array(N).keys()].map((i) => (i * (n - 1)) / (N - 1));
-    return { p: fs.map(at), gap: fs.slice(0, -1).map((f, i) => { for (let k = Math.floor(f); k < Math.ceil(fs[i + 1]); k++) if (gap[k]) return true; return false; }) };
-  };
-  // a smooth tube through the backbone (Catmull-Rom), drawn in short runs so later strands pass over earlier ones
-  const drawTube = (pts, gaps, alpha) => {
-    mg.clearRect(0, 0, L.hw, L.hh);
-    if (alpha <= 0) return;
-    mg.globalAlpha = alpha; mg.lineCap = "round"; mg.lineJoin = "round";
-    const RUN = 12;
-    for (let s0 = 0; s0 < N - 1; s0 += RUN) {
-      const path = new Path2D();
-      let open = false;
-      for (let i = s0; i < Math.min(N - 1, s0 + RUN); i++) {
-        if (gaps[i]) { open = false; continue; }
-        const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(N - 1, i + 2)];
-        if (!open) { path.moveTo(p1[0], p1[1]); open = true; }
-        path.bezierCurveTo(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6, p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6, p2[0], p2[1]);
-      }
-      mg.strokeStyle = "rgba(85,96,58,.42)"; mg.lineWidth = 7; mg.stroke(path);
-      mg.strokeStyle = tubeAt(Math.min(1, (s0 + RUN / 2) / (N - 1))); mg.lineWidth = 4.6; mg.stroke(path);
-    }
-    mg.globalAlpha = 1;
-  };
-  // the morph's shape at e (0 to 1): factored out so #/?morph=0.5 can hold one moment of it, for screenshots
-  const morphAt = (A, B, e) => {
-    const ca = A.p.reduce((m, q) => [m[0] + q[0] / N, m[1] + q[1] / N], [0, 0]), cb = B.p.reduce((m, q) => [m[0] + q[0] / N, m[1] + q[1] / N], [0, 0]);
-    const lift = Math.sin(Math.PI * e), c = [lerp(ca[0], cb[0], e), lerp(ca[1], cb[1], e)];
-    const pts = A.p.map((q, i) => {
-      const u = i / (N - 1), x = lerp(q[0], B.p[i][0], e) - c[0], y = lerp(q[1], B.p[i][1], e) - c[1];
-      const th = lift * (0.5 + 0.9 * u) * 0.9, sc = 1 + 0.1 * lift;     // a twist that runs along the chain
-      return [c[0] + sc * (x * Math.cos(th) - y * Math.sin(th)), c[1] + sc * (x * Math.sin(th) + y * Math.cos(th))];
-    });
-    drawTube(pts, e < 0.5 ? A.gap : B.gap, 1);
-  };
-  const tween = (dur, fn, ease = "easeInOut") => (M ? M.animate(0, 1, { duration: dur, ease, onUpdate: fn }).finished : (fn(1), Promise.resolve()));
+  // between loops the backbone refolds, in 3D, from this protein into the next (see Mol3D.hero's morphTo)
   const next = async () => {
     busy = true;
     const nd = await api(`/api/hero/story?i=${(d.i + 1) % d.n}`);
     if (!alive) return;
     callout(false, true); P = null;
     if (shown) { ctl.clearLigand(); shown = false; }
-    ctl.pause();
-    const toHero = (q) => [q.x - L.left, q.y - L.top];
-    const A = resample(ctl.outline().map(toHero));
-    await tween(0.45, (t) => { drawTube(A.p, A.gap, t); molEl.style.opacity = 1 - t; });
-    if (!alive) return;
-    await ctl.load(`/api/hero.pdb?id=${nd.pdb}`);
+    await ctl.morphTo(`/api/hero.pdb?id=${nd.pdb}`);
     if (!alive) return;
     build(nd);
-    const B = resample(ctl.outline().map(toHero));
-    await tween(2.0, (e) => morphAt(A, B, e), [0.65, 0, 0.35, 1]);
-    if (!alive) return;
-    await tween(0.6, (t) => { molEl.style.opacity = t; drawTube(B.p, B.gap, 1 - t); }, "easeOut");
-    mg.clearRect(0, 0, L.hw, L.hh);
-    ctl.resume();
     t0 = performance.now(); busy = false;
   };
   const frame = (now, fixed) => {
@@ -306,24 +247,13 @@ function story(hero, svg, box, beats, cap, first, ctl) {
   };
   const still = parseFloat((location.hash.match(/story=([\d.]+)/) || [])[1]);   // #/?story=11&s=2 holds one moment of one complex, for screenshots
   const held = REDUCE || !isNaN(still) ? (isNaN(still) ? 11 : still) : null;
-  const onResize = () => { layout(); sizeMorph(); P = null; callout(false, true); if (heldDraw) heldDraw(); else if (held != null) frame(0, held); };
+  const onResize = () => { layout(); P = null; callout(false, true); if (held != null && isNaN(heldMorph)) frame(0, held); };
   window.addEventListener("resize", onResize);
-  let heldDraw = null;
-  const heldMorph = parseFloat((location.hash.match(/morph=([\d.]+)/) || [])[1]);
+  const heldMorph = parseFloat((location.hash.match(/morph=([\d.]+)/) || [])[1]);   // #/?morph=0.5 holds one moment of the refold
   if (!isNaN(heldMorph)) {
-    setTimeout(async () => {                             // after the window has settled, since a resize clears the canvas
-      const toHero = (q) => [q.x - L.left, q.y - L.top];
-      ctl.pause();
-      const A = resample(ctl.outline().map(toHero));
-      const nd = await api(`/api/hero/story?i=${(d.i + 1) % d.n}`);
-      await ctl.load(`/api/hero.pdb?id=${nd.pdb}`);
-      molEl.style.opacity = 0;
-      const B = resample(ctl.outline().map(toHero));
-      heldDraw = () => morphAt(A, B, heldMorph);
-      heldDraw();
-    }, 1500);
+    api(`/api/hero/story?i=${(d.i + 1) % d.n}`).then((nd) => ctl.morphTo(`/api/hero.pdb?id=${nd.pdb}`, { hold: heldMorph }));
   } else if (held != null) frame(0, held); else raf = requestAnimationFrame(frame);
-  return () => { alive = false; cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); if (breathe) breathe.stop(); label.remove(); mc.remove(); };
+  return () => { alive = false; cancelAnimationFrame(raf); window.removeEventListener("resize", onResize); if (breathe) breathe.stop(); label.remove(); };
 }
 
 async function viewStart() {

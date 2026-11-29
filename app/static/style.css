@@ -99,7 +99,6 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 48px 120px; }
 .beats li i { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: var(--line); }
 .beats li s { display: block; height: 100%; width: 0; background: var(--ink); }
 .beats li.on { color: var(--ink); }
-.hero3 .morph { position: absolute; left: 0; top: 0; z-index: 2; pointer-events: none; }
 .hero3 .story { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; overflow: visible; }
 .story .s-axis { stroke: var(--ash); stroke-width: 1; }
 .story .s-axis, .story .s-scan, .story .s-formula { opacity: 0; }   /* until the first frame places them */
